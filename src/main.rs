@@ -1,0 +1,1639 @@
+//! Хаб — одне вікно, що з'являється за гарячою клавішею:
+//!   Ctrl+Space        лаунчер: програми, калькулятор, «?питання» до LLM, стан ПК, ігровий режим
+//!   Ctrl+Shift+Space  дії з виділеним текстом (налаштовуються)
+//! Іконка в треї: клік — відкрити, меню — ігровий режим, налаштування, вихід.
+#![windows_subsystem = "windows"]
+
+mod apps;
+mod calc;
+mod clip;
+mod config;
+mod ctxmenu;
+mod effects;
+mod gamma;
+mod icon;
+mod llm;
+mod modules;
+mod settings;
+mod shell;
+mod sysmon;
+mod theme;
+mod widgets;
+
+use eframe::egui::{self, Color32, CornerRadius, FontId, Key, Margin, Modifiers, RichText, Sense, Stroke, ViewportCommand};
+use global_hotkey::{hotkey::HotKey, GlobalHotKeyManager};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use theme::{p, semibold};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+const W: f32 = 720.0;
+const H: f32 = 600.0;
+pub const SW: f32 = 860.0;
+pub const SH: f32 = 600.0;
+
+/// Запити з гарячих клавіш і трея (інші потоки) → вікно.
+enum Request {
+    Launcher,
+    Text { text: Option<String>, hwnd: isize },
+    Settings,
+    /// дія з контекстного меню Провідника
+    Context { verb: String, paths: Vec<std::path::PathBuf> },
+}
+
+static CTX: OnceLock<egui::Context> = OnceLock::new();
+static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+static MENU: Mutex<Vec<MenuId>> = Mutex::new(Vec::new());
+static ID_LAUNCH: AtomicU32 = AtomicU32::new(0);
+static ID_TEXT: AtomicU32 = AtomicU32::new(0);
+/// помилка перемикання Wi-Fi/Bluetooth із фонового потоку
+static RADIO_ERR: Mutex<Option<String>> = Mutex::new(None);
+
+fn wake() {
+    if let Some(c) = CTX.get() {
+        c.request_repaint();
+    }
+}
+
+fn post(r: Request) {
+    *REQUEST.lock().unwrap() = Some(r);
+    wake();
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Launcher,
+    Text,
+    Settings,
+}
+
+enum Item {
+    Calc(String),
+    App(apps::App),
+    Ask(String),
+    Mod(usize, ModOp),
+}
+
+#[derive(Clone, Copy)]
+enum ModOp {
+    Launch,
+    Close,
+    Kill,
+    Restart,
+    Action(usize),
+    Folder,
+}
+
+struct Job {
+    answer: Arc<Mutex<llm::Answer>>,
+    stop: Arc<AtomicBool>,
+    title: String,
+    pasteable: bool,
+}
+
+struct Hotkeys {
+    manager: GlobalHotKeyManager,
+    launch: (HotKey, String),
+    text: (HotKey, String),
+}
+
+struct Hub {
+    index: Arc<Mutex<apps::Index>>,
+    status: Arc<Mutex<sysmon::Status>>,
+    monitor_on: Arc<AtomicBool>,
+    visible: bool,
+    shown_at: Instant,
+    mode: Mode,
+    query: String,
+    pending_query: Option<String>,
+    selected: usize,
+    scroll_to_sel: bool,
+    focus_input: bool,
+    source: Option<String>,
+    source_hwnd: isize,
+    custom: String,
+    job: Option<Job>,
+    game: bool,
+    notice: Option<(String, Instant)>,
+    tray: TrayIcon,
+    menu_open: MenuItem,
+    menu_game: CheckMenuItem,
+    ids: [MenuId; 4], // відкрити, ігровий режим, налаштування, вийти
+    hk: Hotkeys,
+    /// показати/сховати кнопку на панелі задач — у наступному кадрі, коли вікно вже видиме
+    pending_taskbar: Option<bool>,
+    /// лаунчер перетягнули — запам'ятати позицію при закритті
+    dragged_to: Option<egui::Pos2>,
+    dragging: bool,
+    /// текстури іконок трею: файл → (розмір PNG, текстура)
+    tray_tex: std::collections::HashMap<String, (usize, egui::TextureHandle)>,
+    /// файли / папки з контекстного меню (порожньо — звичайні дії з виділеним текстом)
+    files: Vec<std::path::PathBuf>,
+    /// відкрито пунктом «Доручити AI-агенту…»: Enter у полі запускає агента
+    agent_task: bool,
+    // налаштування
+    set: settings::State,
+}
+
+impl Hub {
+    fn show(&mut self, ctx: &egui::Context, mode: Mode) {
+        let cfg = config::get();
+        theme::apply(ctx, &cfg); // «системна» тема могла змінитися
+        effects::set_vibrancy(cfg.vibrancy, p().dark);
+        if self.mode == Mode::Settings && mode != Mode::Settings {
+            self.set.flush(); // перехід із налаштувань у лаунчер — нічого не губимо
+        }
+        self.mode = mode;
+        self.selected = 0;
+        self.focus_input = true;
+        self.stop_job();
+        if mode == Mode::Launcher {
+            self.query = self.pending_query.take().unwrap_or_default();
+        }
+        if mode == Mode::Settings {
+            self.set.open();
+        }
+        self.custom.clear();
+        self.monitor_on.store(true, Ordering::Relaxed);
+        let (w, h) = if mode == Mode::Settings { (self.set.size.x, self.set.size.y) } else { (W, H) };
+        // розмір змінюється лише у вікна налаштувань (за край або кут)
+        ctx.send_viewport_cmd(ViewportCommand::Resizable(mode == Mode::Settings));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(if mode == Mode::Settings {
+            egui::vec2(720.0, 460.0)
+        } else {
+            egui::vec2(W, H)
+        }));
+        self.pending_taskbar = Some(mode == Mode::Settings);
+        // по центру монітора: лаунчер — у верхній третині, налаштування — посередині
+        let ppp = ctx.pixels_per_point();
+        let (sw, sh) = unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+            (GetSystemMetrics(SM_CXSCREEN) as f32 / ppp, GetSystemMetrics(SM_CYSCREEN) as f32 / ppp)
+        };
+        let y = if mode == Mode::Settings { (sh - h) / 2.0 } else { sh * 0.2 };
+        let mut pos = egui::pos2((sw - w) / 2.0, y.max(20.0));
+        if mode != Mode::Settings {
+            if let Some([x, y]) = config::get().launcher_pos {
+                // збережена позиція, але в межах усіх моніторів (монітор могли відключити)
+                let (vx, vy, vw, vh) = unsafe {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                                                                        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+                    (GetSystemMetrics(SM_XVIRTUALSCREEN) as f32 / ppp, GetSystemMetrics(SM_YVIRTUALSCREEN) as f32 / ppp,
+                     GetSystemMetrics(SM_CXVIRTUALSCREEN) as f32 / ppp, GetSystemMetrics(SM_CYVIRTUALSCREEN) as f32 / ppp)
+                };
+                pos = egui::pos2(x.clamp(vx, (vx + vw - w).max(vx)), y.clamp(vy, (vy + vh - h).max(vy)));
+            }
+        }
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(w, h)));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if mode == Mode::Settings {
+            egui::WindowLevel::Normal
+        } else {
+            egui::WindowLevel::AlwaysOnTop
+        }));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.visible = true;
+        self.shown_at = Instant::now();
+    }
+
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.stop_job();
+        self.dragging = false;
+        if let Some(p) = self.dragged_to.take() {
+            let mut c = (*config::get()).clone();
+            c.launcher_pos = Some([p.x, p.y]);
+            let _ = config::set(c);
+            self.set.open_draft_refresh();
+        }
+        self.set.flush();
+        self.visible = false;
+        self.monitor_on.store(false, Ordering::Relaxed);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn stop_job(&mut self) {
+        if let Some(j) = self.job.take() {
+            j.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn start_job(&mut self, title: String, system: &str, user: String, pasteable: bool) {
+        self.stop_job();
+        let answer = Arc::new(Mutex::new(llm::Answer::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        llm::ask(config::get(), system.to_string(), user, answer.clone(), stop.clone(), wake);
+        self.job = Some(Job { answer, stop, title, pasteable });
+    }
+
+    fn note(&mut self, s: impl Into<String>) {
+        self.notice = Some((s.into(), Instant::now()));
+    }
+
+    fn toggle_game(&mut self) {
+        self.game = !self.game;
+        let cfg = config::get();
+        let cmds = if self.game { cfg.game_on.clone() } else { cfg.game_off.clone() };
+        let on = self.game;
+        std::thread::spawn(move || {
+            let _ = sysmon::run_commands(&cmds);
+        });
+        self.menu_game.set_checked(on);
+        let n = 32;
+        if let Ok(i) = tray_icon::Icon::from_rgba(icon::draw(n, if on { icon::GAME } else { icon::BLUE }), n, n) {
+            let _ = self.tray.set_icon(Some(i));
+        }
+        self.note(if on { "Ігровий режим увімкнено" } else { "Ігровий режим вимкнено" });
+    }
+
+    /// Перереєструвати гарячі клавіші; у разі помилки старі залишаються.
+    fn apply_hotkeys(&mut self, launch: &str, text: &str) -> Result<(), String> {
+        let parse = |s: &str| s.parse::<HotKey>().map_err(|_| format!("«{s}» — невідома комбінація"));
+        let (l, t) = (parse(launch)?, parse(text)?);
+        if l.id() == t.id() {
+            return Err("Обидві дії не можуть мати однакову комбінацію".into());
+        }
+        let m = &self.hk.manager;
+        let _ = m.unregister(self.hk.launch.0);
+        let _ = m.unregister(self.hk.text.0);
+        if m.register(l).is_err() || m.register(t).is_err() {
+            let _ = m.unregister(l);
+            let _ = m.unregister(t);
+            let _ = m.register(self.hk.launch.0);
+            let _ = m.register(self.hk.text.0);
+            return Err("Комбінацію вже використовує інша програма — обери іншу".into());
+        }
+        ID_LAUNCH.store(l.id(), Ordering::Relaxed);
+        ID_TEXT.store(t.id(), Ordering::Relaxed);
+        self.hk.launch = (l, launch.to_string());
+        self.hk.text = (t, text.to_string());
+        self.menu_open.set_text(format!("Відкрити ({launch})"));
+        let _ = self.tray.set_tooltip(Some(format!("Хаб — {launch} / {text}")));
+        Ok(())
+    }
+
+    fn items(&self) -> Vec<Item> {
+        let cfg = config::get();
+        let q = self.query.trim();
+        if let Some(rest) = q.strip_prefix('?') {
+            return vec![Item::Ask(rest.trim().to_string())];
+        }
+        let mut v = vec![];
+        if cfg.calculator {
+            if let Some(x) = calc::eval(q) {
+                v.push(Item::Calc(calc::format(x)));
+            }
+        }
+        // модулі: «голос» → «Голосовий ввід: Запустити / Зупинити …»
+        let ql = q.to_lowercase();
+        if !ql.is_empty() {
+            let running = self.status.lock().unwrap().running.clone();
+            for (i, m) in cfg.modules.iter().enumerate() {
+                if !m.name.to_lowercase().contains(&ql) {
+                    continue;
+                }
+                let on = !m.process.is_empty() && running.contains(&m.process.to_lowercase());
+                v.push(Item::Mod(i, if on { ModOp::Close } else { ModOp::Launch }));
+                v.extend((0..m.actions.len()).map(|k| Item::Mod(i, ModOp::Action(k))));
+            }
+        }
+        let idx = self.index.lock().unwrap();
+        v.extend(apps::search(&idx, q, cfg.max_results).into_iter().map(Item::App));
+        if !q.is_empty() && cfg.ask_fallback {
+            v.push(Item::Ask(q.to_string()));
+        }
+        v
+    }
+
+    fn activate(&mut self, ctx: &egui::Context, item: Item) {
+        match item {
+            Item::Calc(r) => {
+                clip::set_clipboard(&r);
+                self.note(format!("{r} скопійовано"));
+            }
+            Item::App(a) => {
+                apps::launch(&self.index, &a);
+                self.hide(ctx);
+            }
+            Item::Ask(q) if !q.is_empty() => {
+                let sys = config::get().ask_system.clone();
+                self.start_job(q.clone(), &sys, q, false)
+            }
+            Item::Ask(_) => {}
+            Item::Mod(i, op) => self.module_op(ctx, i, op),
+        }
+    }
+
+    fn module_op(&mut self, ctx: &egui::Context, i: usize, op: ModOp) {
+        let cfg = config::get();
+        let Some(m) = cfg.modules.get(i) else { return };
+        match op {
+            ModOp::Launch => {
+                m.launch();
+                self.note(format!("{} — запуск", m.name));
+            }
+            ModOp::Close => {
+                m.close(false);
+                self.note(format!("{} — закриваю", m.name));
+            }
+            ModOp::Kill => {
+                m.close(true);
+                self.note(format!("{} — завершено", m.name));
+            }
+            ModOp::Restart => {
+                m.close(true);
+                let m2 = m.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    m2.launch();
+                });
+                self.note(format!("{} — перезапуск", m.name));
+            }
+            ModOp::Action(k) => {
+                if let Some(a) = m.actions.get(k) {
+                    modules::run_action(a);
+                    self.note(format!("{}: {}", m.name, a.name));
+                }
+            }
+            ModOp::Folder => {
+                if let Some(d) = m.folder() {
+                    let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+                    self.hide(ctx);
+                }
+            }
+        }
+    }
+
+    /// Швидке керування дисплеєм: пресет і повзунок гами.
+    fn display_row(&mut self, ui: &mut egui::Ui) {
+        let pal = p();
+        let mut cfg = (*config::get()).clone();
+        let before = cfg.clone();
+        let mut save = false;
+        egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("☀").size(16.0).color(Color32::from_rgb(0xFF, 0xD6, 0x0A)));
+                ui.label(RichText::new("Дисплей").size(13.5));
+                ui.add_space(6.0);
+                let mut v = if cfg.display_custom { "custom".to_string() } else { "normal".to_string() };
+                if widgets::segmented(ui, &mut v, &[("normal", "Звичайний"), ("custom", "Свій")]) {
+                    cfg.display_custom = v == "custom";
+                    save = true;
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Гама").size(12.5).color(pal.text2));
+                let r = ui.add(egui::Slider::new(&mut cfg.gamma, 0.5..=2.0).step_by(0.01).fixed_decimals(2));
+                if r.changed() {
+                    cfg.display_custom = true;
+                }
+                // у файл — коли відпустив повзунок, на екран — одразу
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    save = true;
+                }
+            });
+        });
+        if cfg != before || save {
+            if let Err(e) = gamma::apply(cfg.display_custom, cfg.gamma_params()) {
+                self.note(e);
+            }
+            if save {
+                let _ = config::set(cfg);
+            } else {
+                // під час перетягування — лише в пам'яті, щоб не писати файл щокадру
+                config::set_in_memory(cfg);
+            }
+        }
+    }
+
+    /// Плитки програм-модулів із меню дій.
+    fn modules_row(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let pal = p();
+        let cfg = config::get();
+        let running = self.status.lock().unwrap().running.clone();
+        let mut op: Option<(usize, ModOp)> = None;
+        let mut open_settings = false;
+        ui.label(RichText::new("Програми").font(semibold(13.0)).color(pal.text2));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            for (i, m) in cfg.modules.iter().enumerate() {
+                let known = !m.process.is_empty();
+                let on = known && running.contains(&m.process.to_lowercase());
+                let resp = egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin { left: 8, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let g = m.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+                        let r = widgets::badge(ui, &g, name_color(&m.name), 24.0).rect;
+                        if known {
+                            let c = r.right_bottom() + egui::vec2(-2.0, -2.0);
+                            ui.painter().circle_filled(c, 5.0, pal.window);
+                            ui.painter().circle_filled(c, 3.5, if on { pal.green } else { pal.text3 });
+                        }
+                        ui.label(RichText::new(&m.name).size(13.5));
+                        ui.label(RichText::new("⌄").size(12.0).color(pal.text3));
+                    });
+                }).response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &m.name));
+                if resp.hovered() {
+                    ui.painter().rect_filled(resp.rect, CornerRadius::same(12), pal.hover);
+                }
+                egui::Popup::menu(&resp).show(|ui| {
+                    ui.set_min_width(200.0);
+                    ui.label(RichText::new(&m.name).font(semibold(13.0)));
+                    if known {
+                        ui.label(RichText::new(if on { "запущено" } else { "не запущено" }).size(11.5)
+                            .color(if on { pal.green } else { pal.text3 }));
+                    }
+                    ui.separator();
+                    if (!on || !known) && ui.button("▶  Запустити").clicked() {
+                        op = Some((i, ModOp::Launch));
+                    }
+                    if on {
+                        if ui.button("↻  Перезапустити").clicked() {
+                            op = Some((i, ModOp::Restart));
+                        }
+                        if ui.button("✕  Закрити").clicked() {
+                            op = Some((i, ModOp::Close));
+                        }
+                        if ui.button(RichText::new("⏻  Завершити примусово").color(pal.red)).clicked() {
+                            op = Some((i, ModOp::Kill));
+                        }
+                    }
+                    if !m.actions.is_empty() {
+                        ui.separator();
+                        for (k, a) in m.actions.iter().enumerate() {
+                            if ui.button(format!("✦  {}", a.name)).clicked() {
+                                op = Some((i, ModOp::Action(k)));
+                            }
+                        }
+                    }
+                    ui.separator();
+                    if m.folder().is_some() && ui.button("📁  Відкрити папку").clicked() {
+                        op = Some((i, ModOp::Folder));
+                    }
+                    if ui.button("⚙  Налаштувати…").clicked() {
+                        open_settings = true;
+                    }
+                });
+            }
+            let add = egui::Frame::new().stroke(Stroke::new(1.0, pal.sep)).corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+                ui.label(RichText::new("+  Додати програму").size(13.0).color(pal.text2));
+            }).response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            add.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Додати програму"));
+            if add.clicked() {
+                open_settings = true;
+            }
+        });
+        if let Some((i, o)) = op {
+            self.module_op(&ctx, i, o);
+        }
+        if open_settings {
+            self.set.goto("modules");
+            self.show(&ctx, Mode::Settings);
+        }
+    }
+
+    fn tray_texture(&mut self, ctx: &egui::Context, a: &shell::TrayApp) -> Option<egui::TextureHandle> {
+        if let Some((n, t)) = self.tray_tex.get(&a.file) {
+            if *n == a.png.len() {
+                return Some(t.clone());
+            }
+        }
+        let img = shell::decode_png(&a.png)?;
+        let t = ctx.load_texture(format!("tray-{}", a.file), img, egui::TextureOptions::LINEAR);
+        self.tray_tex.insert(a.file.clone(), (a.png.len(), t.clone()));
+        Some(t)
+    }
+
+    /// Іконка програми з трею: клік — як по іконці в треї, правий клік — її меню.
+    fn tray_icon(&mut self, ui: &mut egui::Ui, a: &shell::TrayApp, size: f32, label: bool) -> bool {
+        let ctx = ui.ctx().clone();
+        let pal = p();
+        let tex = self.tray_texture(&ctx, a);
+        let w = if label { 76.0 } else { size + 12.0 };
+        let h = if label { size + 30.0 } else { size + 12.0 };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a.name));
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(8), pal.hover);
+        }
+        let icon = egui::Rect::from_center_size(
+            if label { egui::pos2(rect.center().x, rect.top() + 6.0 + size / 2.0) } else { rect.center() },
+            egui::vec2(size, size));
+        match tex {
+            Some(t) => {
+                ui.painter().image(t.id(), icon, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                let g = a.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+                ui.painter().rect_filled(icon, CornerRadius::same(4), name_color(&a.name));
+                ui.painter().text(icon.center(), egui::Align2::CENTER_CENTER, g, semibold(size * 0.6), Color32::WHITE);
+            }
+        }
+        if label {
+            let mut name = a.name.clone();
+            if name.chars().count() > 11 {
+                name = name.chars().take(10).collect::<String>() + "…";
+            }
+            ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 9.0), egui::Align2::CENTER_CENTER, name,
+                              FontId::proportional(11.0), pal.text2);
+        }
+        let tip = if a.tip.is_empty() { a.name.clone() } else { a.tip.clone() };
+        let resp = resp.on_hover_text(format!("{tip}\nКлік — відкрити · правий клік — меню програми"))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let right = resp.secondary_clicked();
+        if resp.clicked() || right {
+            shell::click(a, right);
+            self.hide(&ctx);
+            return true;
+        }
+        false
+    }
+
+    /// Варіант «Рядок»: іконки трею завжди на виду.
+    fn tray_row(&mut self, ui: &mut egui::Ui) {
+        let pal = p();
+        let apps = self.status.lock().unwrap().tray.clone();
+        ui.label(RichText::new("Трей").font(semibold(13.0)).color(pal.text2));
+        ui.add_space(6.0);
+        egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                if apps.is_empty() {
+                    ui.label(RichText::new("  Завантажую…").size(12.5).color(pal.text3));
+                }
+                for a in &apps {
+                    if self.tray_icon(ui, a, 20.0, false) {
+                        break;
+                    }
+                }
+            });
+        });
+    }
+
+    /// Варіант «Кнопка»: плитка, що розгортається в сітку іконок (як «приховані піктограми» Windows).
+    fn tray_button(&mut self, ui: &mut egui::Ui) {
+        let pal = p();
+        let apps = self.status.lock().unwrap().tray.clone();
+        let label = format!("Трей · {}", apps.len());
+        wrap_for(ui, text_w(ui, &label) + 24.0 + 22.0 * apps.len().min(3) as f32 + 24.0);
+        let resp = egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // перші три іконки — прев'ю
+                for a in apps.iter().take(3) {
+                    if let Some(t) = self.tray_texture(ui.ctx(), a) {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+                        ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(label).size(13.5));
+                ui.label(RichText::new("⌄").size(12.0).color(pal.text3));
+            });
+        }).response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Трей"));
+        if resp.hovered() {
+            ui.painter().rect_filled(resp.rect, CornerRadius::same(12), pal.hover);
+        }
+        egui::Popup::menu(&resp).show(|ui| {
+            ui.label(RichText::new("Іконки трею").font(semibold(13.0)));
+            ui.label(RichText::new("Клік — відкрити, правий клік — меню програми").size(11.5).color(pal.text3));
+            ui.add_space(4.0);
+            egui::Grid::new("tray-grid").spacing(egui::vec2(2.0, 2.0)).show(ui, |ui| {
+                for (i, a) in apps.iter().enumerate() {
+                    if self.tray_icon(ui, a, 24.0, true) {
+                        break;
+                    }
+                    if i % 4 == 3 {
+                        ui.end_row();
+                    }
+                }
+            });
+        });
+    }
+
+    /// Плитки Wi-Fi і Bluetooth (як у швидких налаштуваннях Windows).
+    fn radio_tiles(&mut self, ui: &mut egui::Ui) {
+        let r = self.status.lock().unwrap().radios.clone();
+        for wifi in [true, false] {
+            let Some(on) = (if wifi { r.wifi } else { r.bt }) else { continue };
+            let label = match (wifi, on) {
+                (true, true) => r.ssid.clone().map(|s| {
+                    let s = if s.chars().count() > 14 { s.chars().take(13).collect::<String>() + "…" } else { s };
+                    format!("Wi-Fi · {s}")
+                }).unwrap_or("Wi-Fi".into()),
+                (true, false) => "Wi-Fi вимк.".into(),
+                (false, true) => "Bluetooth".into(),
+                (false, false) => "Bluetooth вимк.".into(),
+            };
+            wrap_for(ui, text_w(ui, &label) + 50.0);
+            let resp = quick_tile(ui, if wifi { paint_wifi } else { paint_bt }, &label, on)
+                .on_hover_text(if wifi { "Клік — увімкнути/вимкнути Wi-Fi\nПравий клік — параметри мережі" }
+                               else { "Клік — увімкнути/вимкнути Bluetooth\nПравий клік — параметри Bluetooth" });
+            if resp.clicked() {
+                // одразу показуємо новий стан, справжній прийде з наступним опитуванням
+                {
+                    let mut s = self.status.lock().unwrap();
+                    if wifi { s.radios.wifi = Some(!on); s.radios.ssid = None; } else { s.radios.bt = Some(!on); }
+                }
+                shell::set_radio(wifi, !on, |res| {
+                    if let Err(e) = res {
+                        *RADIO_ERR.lock().unwrap() = Some(e);
+                        wake();
+                    }
+                });
+            }
+            if resp.secondary_clicked() {
+                shell::open_settings(if wifi { "ms-settings:network-wifi" } else { "ms-settings:bluetooth" });
+                let ctx = ui.ctx().clone();
+                self.hide(&ctx);
+            }
+        }
+    }
+
+    /// Пункт контекстного меню Провідника.
+    fn context_action(&mut self, ctx: &egui::Context, verb: &str, paths: Vec<std::path::PathBuf>) {
+        match verb {
+            "module" => {
+                let mut c = (*config::get()).clone();
+                for p in &paths {
+                    c.modules.push(modules::from_path(&p.display().to_string()));
+                }
+                let n = paths.len();
+                let _ = config::set(c);
+                self.set.goto("modules");
+                self.show(ctx, Mode::Settings);
+                self.note(format!("Додано до програм: {n}"));
+            }
+            "copy" => {
+                clip::set_clipboard(&ctxmenu::describe(&paths));
+                self.show(ctx, Mode::Launcher);
+                self.note(format!("Скопійовано для чату ШІ: {}", ctxmenu::title(&paths)));
+            }
+            _ => {
+                self.source = Some(ctxmenu::describe(&paths));
+                self.source_hwnd = 0;
+                self.files = paths;
+                self.agent_task = verb == "agent";
+                self.custom.clear();
+                self.show(ctx, Mode::Text);
+                if verb == "summary" {
+                    let src = self.source.clone().unwrap_or_default();
+                    self.start_job("Підсумок".into(), "Коротко підсумуй українською, що в цих файлах / папці: призначення, \
+головне, на що звернути увагу. Списком, без вступу.", llm::wrap_text(&src), false);
+                }
+                if self.agent_task {
+                    self.focus_input = true;
+                }
+            }
+        }
+    }
+
+    fn handle_external(&mut self, ctx: &egui::Context) {
+        if let Some(r) = REQUEST.lock().unwrap().take() {
+            match r {
+                Request::Launcher => {
+                    if self.visible && self.mode == Mode::Launcher {
+                        self.hide(ctx); // та сама клавіша вдруге — сховати
+                    } else {
+                        self.show(ctx, Mode::Launcher);
+                    }
+                }
+                Request::Settings => self.show(ctx, Mode::Settings),
+                Request::Text { text, hwnd } => {
+                    self.source = text.filter(|t| !t.trim().is_empty());
+                    self.source_hwnd = hwnd;
+                    self.files.clear();
+                    self.agent_task = false;
+                    self.show(ctx, Mode::Text);
+                }
+                Request::Context { verb, paths } => self.context_action(ctx, &verb, paths),
+            }
+        }
+        let ids: Vec<MenuId> = std::mem::take(&mut *MENU.lock().unwrap());
+        for id in ids {
+            if id == self.ids[0] {
+                self.show(ctx, Mode::Launcher);
+            } else if id == self.ids[1] {
+                self.toggle_game();
+            } else if id == self.ids[2] {
+                self.show(ctx, Mode::Settings);
+            } else if id == self.ids[3] {
+                self.set.flush();
+                std::process::exit(0);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ лаунчер
+    fn search_bar(&mut self, ui: &mut egui::Ui, hint: &str) -> egui::Response {
+        let pal = p();
+        ui.horizontal(|ui| {
+            ui.set_min_height(52.0);
+            ui.add_space(18.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
+            magnifier(ui.painter(), rect.center(), pal.text2);
+            ui.add_space(6.0);
+            ui.add(egui::TextEdit::singleline(&mut self.query)
+                .hint_text(RichText::new(hint).color(pal.text3))
+                .font(FontId::proportional(22.0))
+                .frame(egui::Frame::NONE)
+                .margin(Margin::ZERO)
+                .desired_width(ui.available_width() - 16.0))
+        }).inner
+    }
+
+    fn launcher(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let pal = p();
+        let items = self.items();
+        let n = items.len();
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) && n > 0 {
+            self.selected = (self.selected + 1) % n;
+            self.scroll_to_sel = true;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) && n > 0 {
+            self.selected = (self.selected + n - 1) % n;
+            self.scroll_to_sel = true;
+        }
+        self.selected = self.selected.min(n.saturating_sub(1));
+
+        let r = self.search_bar(ui, "Пошук програм, 2+2 або ?питання");
+        if self.focus_input {
+            r.request_focus();
+            self.focus_input = false;
+        }
+        if r.changed() {
+            self.selected = 0;
+            self.stop_job();
+        }
+        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        hsep(ui);
+
+        let body_h = ui.available_height() - 38.0;
+        let mut pick = None;
+        egui::Frame::new().inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+            ui.set_height(body_h - 16.0);
+            ui.set_width(ui.available_width());
+            if self.job.is_some() {
+                self.answer_view(ui);
+                return;
+            }
+            if self.query.trim().is_empty() {
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.home(ui));
+                return;
+            }
+            let mut clicked = None;
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (i, it) in items.iter().enumerate() {
+                    let (glyph, color, text, hint) = match it {
+                        Item::Calc(r) => ("=".to_string(), pal.orange, r.clone(), "Копіювати"),
+                        Item::App(a) => (a.name.chars().next().unwrap_or('?').to_uppercase().to_string(),
+                                         name_color(&a.name), a.name.clone(), "Програма"),
+                        Item::Ask(q) => ("✦".to_string(), Color32::from_rgb(0xBF, 0x5A, 0xF2),
+                                         if q.is_empty() { "Запитати ШІ…".into() } else { format!("Запитати ШІ: {q}") }, "ШІ"),
+                        Item::Mod(i, op) => {
+                            let cfg = config::get();
+                            let m = &cfg.modules[*i];
+                            let what = match op {
+                                ModOp::Launch => "Запустити".to_string(),
+                                ModOp::Close => "Закрити".to_string(),
+                                ModOp::Action(k) => m.actions.get(*k).map(|a| a.name.clone()).unwrap_or_default(),
+                                _ => String::new(),
+                            };
+                            (m.name.chars().next().unwrap_or('?').to_uppercase().to_string(), name_color(&m.name),
+                             format!("{}: {what}", m.name), "Дія")
+                        }
+                    };
+                    let sel = i == self.selected;
+                    let w = ui.available_width();
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 40.0), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, sel, &text));
+                    if sel {
+                        ui.painter().rect_filled(rect, CornerRadius::same(8), pal.accent);
+                        if self.scroll_to_sel {
+                            resp.scroll_to_me(None);
+                        }
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(8), pal.hover);
+                    }
+                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    widgets::badge(&mut row, &glyph, color, 26.0);
+                    row.add_space(6.0);
+                    let tc = if sel { Color32::WHITE } else { pal.text };
+                    row.add(egui::Label::new(RichText::new(text).size(15.0).color(tc)).truncate());
+                    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(hint).size(12.0)
+                            .color(if sel { Color32::from_white_alpha(200) } else { pal.text3 }));
+                    });
+                    if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                        self.selected = i;
+                    }
+                    if resp.clicked() {
+                        clicked = Some(i);
+                    }
+                }
+                if items.is_empty() {
+                    ui.add_space(30.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new("Нічого не знайдено").color(pal.text2)));
+                }
+            });
+            self.scroll_to_sel = false;
+            pick = clicked.or((enter && n > 0).then_some(self.selected));
+        });
+        if let Some(i) = pick {
+            if let Some(item) = items.into_iter().nth(i) {
+                self.activate(&ctx, item);
+            }
+        }
+        self.footer(ui, if self.job.is_some() {
+            &[("Esc", "Назад")]
+        } else if self.query.trim().is_empty() {
+            &[("⏎", "Відкрити"), ("?", "Запитати ШІ"), ("Esc", "Закрити")]
+        } else {
+            &[("↑↓", "Вибір"), ("⏎", "Відкрити"), ("Esc", "Закрити")]
+        });
+    }
+
+    /// Порожній запит: кільця завантаження, стан сервісів, швидкі дії.
+    fn home(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let pal = p();
+        let cfg = config::get();
+        if cfg.show_status {
+            let s = self.status.lock().unwrap().clone();
+            let gap = 8.0;
+            let tile_w = (ui.available_width() - 3.0 * gap) / 4.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let ram = if s.ram_total_gb > 0.0 { s.ram_used_gb / s.ram_total_gb } else { 0.0 };
+                ring_tile(ui, tile_w, "Процесор", s.cpu / 100.0, format!("{:.0}%", s.cpu), String::new(),
+                          Color32::from_rgb(0x0A, 0x84, 0xFF));
+                ring_tile(ui, tile_w, "Пам'ять", ram, format!("{:.0}%", ram * 100.0),
+                          format!("{:.1} з {:.0} ГБ", s.ram_used_gb, s.ram_total_gb), Color32::from_rgb(0x30, 0xD1, 0x58));
+                match &s.gpu {
+                    Some(g) => {
+                        ring_tile(ui, tile_w, "Відеокарта", g.util as f32 / 100.0, format!("{}%", g.util),
+                                  format!("{}°C · {}", g.temp, g.name), Color32::from_rgb(0xFF, 0x9F, 0x0A));
+                        let v = if g.vram_total_gb > 0.0 { g.vram_used_gb / g.vram_total_gb } else { 0.0 };
+                        ring_tile(ui, tile_w, "Відеопам'ять", v, format!("{:.0}%", v * 100.0),
+                                  format!("{:.1} з {:.0} ГБ", g.vram_used_gb, g.vram_total_gb), Color32::from_rgb(0xBF, 0x5A, 0xF2));
+                    }
+                    None => ring_tile(ui, tile_w, "Відеокарта", 0.0, "—".into(), "NVIDIA не знайдено".into(), pal.text3),
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                match (&s.llm, s.llm_checked) {
+                    (_, false) => chip(ui, pal.text3, "ШІ: перевіряю…"),
+                    (Some(m), true) => chip(ui, pal.green, &format!("ШІ: {m}")),
+                    (None, true) => chip(ui, pal.text3, "ШІ: модель не завантажена"),
+                }
+                if let Some(m) = &s.agent_mode {
+                    chip(ui, if m == "OFF" { pal.text3 } else { pal.green }, &format!("Агент: {m}"));
+                }
+                if let Some(v) = s.voice_input {
+                    chip(ui, if v { pal.green } else { pal.text3 }, if v { "Голосовий ввід працює" } else { "Голосовий ввід вимкнено" });
+                }
+            });
+            ui.add_space(12.0);
+        }
+        self.display_row(ui);
+        ui.add_space(12.0);
+        self.modules_row(ui);
+        ui.add_space(12.0);
+        if cfg.tray_style == "row" {
+            self.tray_row(ui);
+            ui.add_space(12.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            if cfg.quick_radios {
+                self.radio_tiles(ui);
+            }
+            if cfg.tray_style == "button" {
+                self.tray_button(ui);
+            }
+            let game = if self.game { "Ігровий режим увімк." } else { "Ігровий режим" };
+            wrap_for(ui, text_w(ui, game) + 62.0);
+            if action_tile(ui, "🎮", game, self.game).clicked() {
+                self.toggle_game();
+            }
+            wrap_for(ui, text_w(ui, "Налаштування") + 62.0);
+            if action_tile(ui, "⚙", "Налаштування", false).clicked() {
+                self.show(&ctx, Mode::Settings);
+            }
+        });
+        if let Some(e) = RADIO_ERR.lock().unwrap().take() {
+            self.note(e);
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for k in cfg.hotkey_text.split('+') {
+                widgets::keycap(ui, k);
+            }
+            ui.label(RichText::new("— дії з виділеним текстом у будь-якій програмі").size(12.0).color(pal.text2));
+        });
+        if !self.index.lock().unwrap().ready {
+            ui.label(RichText::new("Індексую програми…").size(12.0).color(pal.text3));
+        }
+    }
+
+    fn footer(&self, ui: &mut egui::Ui, hints: &[(&str, &str)]) {
+        let pal = p();
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, pal.sep));
+        egui::Frame::new().inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+                ui.painter().image(self.set.logo(ui.ctx()).id(), r,
+                                   egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                ui.label(RichText::new("Хаб").size(12.5).color(pal.text2));
+                if config::get().mouse_battery {
+                    self.mouse_chip(ui);
+                }
+                if let Some((msg, t)) = &self.notice {
+                    if t.elapsed() < Duration::from_secs(2) {
+                        ui.label(RichText::new(format!("· {msg}")).size(12.5).color(pal.accent));
+                        ui.ctx().request_repaint_after(Duration::from_millis(300));
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let rev: Vec<_> = hints.iter().rev().cloned().collect();
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (k, what) in rev {
+                        ui.label(RichText::new(what).size(12.0).color(pal.text2));
+                        widgets::keycap(ui, k);
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+        });
+    }
+
+    /// Заряд мишки з програми AJ159 — те саме значення, що в її треї. Клік відкриває програму.
+    fn mouse_chip(&self, ui: &mut egui::Ui) {
+        let pal = p();
+        let m = self.status.lock().unwrap().mouse.clone();
+        let (text, color, tip) = match &m {
+            Some(m) if m.online => {
+                let b = m.battery.unwrap_or(0);
+                let c = if m.charging { pal.green } else if b <= 15 { pal.red } else if b <= 30 { pal.orange } else { pal.text2 };
+                (format!("{}%{}", m.battery.map(|b| b.to_string()).unwrap_or("…".into()), if m.charging { " ⚡" } else { "" }), c,
+                 format!("Заряд мишки: {}%{}", b, if m.charging { " — заряджається" } else { "" }))
+            }
+            Some(m) if m.connected => ("спить".into(), pal.text3, "Мишка спить — поворушіть нею".into()),
+            Some(_) => ("—".into(), pal.text3, "Мишка не підключена".into()),
+            None => ("—".into(), pal.text3, "Програма AJ159 не запущена".into()),
+        };
+        ui.add_space(6.0);
+        let resp = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), Sense::hover());
+            paint_mouse(ui.painter(), r.center(), color, m.as_ref().and_then(|m| m.online.then_some(m.battery).flatten()));
+            ui.label(RichText::new(text).size(12.5).color(color));
+        }).response.interact(Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Заряд мишки"));
+        if resp.on_hover_text(format!("{tip}\nКлік — відкрити програму мишки")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if let Some(exe) = shell::mouse_app() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ дії з текстом
+    fn text_actions(&mut self, ui: &mut egui::Ui) {
+        let pal = p();
+        let cfg = config::get();
+        egui::Frame::new().inner_margin(Margin { left: 18, right: 18, top: 16, bottom: 8 }).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_height(H - 16.0 - 8.0 - 38.0);
+            ui.horizontal(|ui| {
+                if self.files.is_empty() {
+                    widgets::badge(ui, "✎", pal.orange, 26.0);
+                    ui.label(RichText::new("Дії з текстом").font(semibold(17.0)));
+                } else {
+                    widgets::badge(ui, if self.agent_task { "✦" } else { "▤" }, if self.agent_task { pal.green } else { pal.accent }, 26.0);
+                    ui.add(egui::Label::new(RichText::new(ctxmenu::title(&self.files)).font(semibold(17.0))).truncate())
+                        .on_hover_text(self.files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+            });
+            ui.add_space(8.0);
+            let Some(src) = self.source.clone() else {
+                ui.add_space(30.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Нічого не виділено").font(semibold(18.0)));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Виділи текст у будь-якій програмі й натисни {}.", cfg.hotkey_text))
+                        .color(pal.text2));
+                });
+                return;
+            };
+            let preview: String = src.chars().take(400).collect();
+            widgets::group(ui, |ui| {
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().id_salt("src").max_height(56.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(if src.chars().count() > 400 { format!("{preview}…") } else { preview })
+                        .color(pal.text2).size(13.0));
+                });
+                ui.add_space(8.0);
+            });
+            ui.add_space(10.0);
+            let typing = ui.memory(|m| m.focused().is_some());
+            let mut run: Option<usize> = None;
+            let files_mode = !self.files.is_empty();
+            let mut to_agent = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                if files_mode {
+                    let b = ui.add(egui::Button::new(RichText::new("✦  Доручити агенту").size(13.5).color(pal.green))
+                        .corner_radius(CornerRadius::same(14)).min_size(egui::vec2(0.0, 28.0)));
+                    if b.on_hover_text("Напиши завдання в полі нижче — AI-агент виконає його з цими файлами у вікні консолі").clicked() {
+                        to_agent = true;
+                    }
+                }
+                for (i, a) in cfg.actions.iter().enumerate() {
+                    let label = if i < 9 { format!("{}  {}", i + 1, a.name) } else { a.name.clone() };
+                    let resp = ui.add(egui::Button::new(RichText::new(label).size(13.5))
+                        .corner_radius(CornerRadius::same(14)).min_size(egui::vec2(0.0, 28.0)));
+                    if resp.on_hover_text(&a.prompt).clicked() {
+                        run = Some(i);
+                    }
+                }
+            });
+            if !typing && self.job.is_none() {
+                const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+                for (i, k) in KEYS.iter().enumerate().take(cfg.actions.len()) {
+                    if ui.input(|inp| inp.key_pressed(*k)) {
+                        run = Some(i);
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            let hint = if self.agent_task {
+                "Що зробити агенту з цими файлами? — Enter"
+            } else if files_mode {
+                "Питання про ці файли, напр. «що тут можна покращити?» — Enter"
+            } else {
+                "Своя інструкція, напр. «зроби список» — Enter"
+            };
+            let r = ui.add(egui::TextEdit::singleline(&mut self.custom)
+                .hint_text(RichText::new(hint).color(pal.text3))
+                .margin(Margin::symmetric(10, 6))
+                .desired_width(f32::INFINITY));
+            if self.focus_input {
+                r.request_focus();
+                self.focus_input = false;
+            }
+            let entered = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.custom.trim().is_empty();
+            if to_agent || (entered && self.agent_task) {
+                if self.custom.trim().is_empty() {
+                    self.agent_task = true;
+                    self.focus_input = true;
+                    self.note("Напиши завдання для агента в полі нижче");
+                } else {
+                    match ctxmenu::run_agent(&cfg.agent_dir, &self.custom, &self.files) {
+                        Ok(()) => {
+                            self.custom.clear();
+                            let ctx = ui.ctx().clone();
+                            self.hide(&ctx);
+                        }
+                        Err(e) => self.note(e),
+                    }
+                }
+            } else if entered && files_mode {
+                self.start_job(self.custom.trim().to_string(), &cfg.ask_system.clone(),
+                               format!("{}\n\n{}", self.custom.trim(), llm::wrap_text(&src)), false);
+            } else if entered {
+                let instr = format!("{}. Поверни лише результат, без пояснень.", self.custom.trim());
+                self.start_job(self.custom.trim().to_string(), &instr, llm::wrap_text(&src), true);
+            }
+            if let Some(i) = run {
+                let a = cfg.actions[i].clone();
+                // для файлів нема куди вставляти — лише показати й скопіювати
+                self.start_job(a.name, &a.prompt, llm::wrap_text(&src), a.paste && !files_mode);
+            }
+            ui.add_space(10.0);
+            if self.job.is_some() {
+                self.answer_view(ui);
+            }
+        });
+        let pasteable = self.job.as_ref().is_some_and(|j| j.pasteable);
+        self.footer(ui, if pasteable {
+            &[("⏎", "Вставити"), ("Esc", "Закрити")]
+        } else {
+            &[("1–9", "Дія"), ("Esc", "Закрити")]
+        });
+    }
+
+    fn answer_view(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let pal = p();
+        let Some(job) = &self.job else { return };
+        let (text, done, error, model) = {
+            let a = job.answer.lock().unwrap();
+            (a.text.clone(), a.done, a.error.clone(), a.model.clone())
+        };
+        let pasteable = job.pasteable && self.mode == Mode::Text;
+        let title = job.title.clone();
+        let mut paste = false;
+        let mut copy = false;
+        widgets::group(ui, |ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("✦").color(Color32::from_rgb(0xBF, 0x5A, 0xF2)));
+                ui.add(egui::Label::new(RichText::new(&title).font(semibold(14.0))).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !done {
+                        ui.add(egui::Spinner::new().size(12.0).color(pal.text2));
+                    }
+                    ui.label(RichText::new(model.clone()).size(12.0).color(pal.text3));
+                });
+            });
+            ui.add_space(6.0);
+            let max_h = (ui.available_height() - 50.0).max(60.0);
+            egui::ScrollArea::vertical().id_salt("answer").max_height(max_h).stick_to_bottom(!done).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some(e) = &error {
+                    ui.label(RichText::new(e).color(pal.red));
+                } else if text.is_empty() {
+                    ui.label(RichText::new("Думаю…").color(pal.text3));
+                } else {
+                    ui.add(egui::Label::new(RichText::new(&text).size(14.5)).selectable(true));
+                }
+            });
+            ui.add_space(8.0);
+            if done && error.is_none() && !text.is_empty() {
+                ui.horizontal(|ui| {
+                    if pasteable && widgets::primary(ui, "Вставити замість виділеного").clicked() {
+                        paste = true;
+                    }
+                    if ui.button("Копіювати").clicked() {
+                        copy = true;
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        });
+        if done && error.is_none() && !text.is_empty() {
+            // Enter: у текстових діях — вставити (поле своєї інструкції тоді не в фокусі)
+            if pasteable && ui.input(|i| i.key_pressed(Key::Enter)) && !ui.memory(|m| m.focused().is_some()) {
+                paste = true;
+            }
+            if paste {
+                let hwnd = self.source_hwnd;
+                self.hide(&ctx);
+                clip::paste_into(hwnd, text.trim());
+            } else if copy {
+                clip::set_clipboard(text.trim());
+                self.note("Скопійовано");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- дрібні елементи
+fn hsep(ui: &mut egui::Ui) {
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, p().sep));
+    ui.add_space(1.0);
+}
+
+fn magnifier(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let s = Stroke::new(2.0, color);
+    painter.circle_stroke(c + egui::vec2(-2.0, -2.0), 6.5, s);
+    painter.line_segment([c + egui::vec2(2.8, 2.8), c + egui::vec2(8.0, 8.0)], Stroke::new(2.4, color));
+}
+
+/// Стабільний колір плитки програми за її назвою.
+fn name_color(name: &str) -> Color32 {
+    let h = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+    let pal = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF9F0A, 0x30D158, 0x64D2FF, 0xAC8E68];
+    let c = pal[(h as usize) % pal.len()];
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+/// Кільце-індикатор (як «Активність» в Apple Watch).
+fn ring(painter: &egui::Painter, c: egui::Pos2, r: f32, frac: f32, color: Color32, width: f32) {
+    let track = color.gamma_multiply(0.18);
+    painter.circle_stroke(c, r, Stroke::new(width, track));
+    let frac = frac.clamp(0.0, 1.0);
+    if frac <= 0.001 {
+        return;
+    }
+    let n = (64.0 * frac).ceil().max(2.0) as usize;
+    let a0 = -std::f32::consts::FRAC_PI_2;
+    let pts: Vec<egui::Pos2> = (0..=n)
+        .map(|i| {
+            let a = a0 + std::f32::consts::TAU * frac * i as f32 / n as f32;
+            c + egui::vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    let (first, last) = (pts[0], *pts.last().unwrap());
+    painter.add(egui::Shape::line(pts, Stroke::new(width, color)));
+    painter.circle_filled(first, width / 2.0, color);
+    painter.circle_filled(last, width / 2.0, color);
+}
+
+fn ring_tile(ui: &mut egui::Ui, w: f32, title: &str, frac: f32, value: String, sub: String, color: Color32) {
+    let pal = p();
+    let color = if frac > 0.9 { pal.red } else { color };
+    egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(8, 12)).show(ui, |ui| {
+        ui.set_width(w - 16.0);
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), Sense::hover());
+            ring(ui.painter(), rect.center(), 27.0, frac, color, 7.0);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, value, semibold(15.0), pal.text);
+            ui.add_space(4.0);
+            ui.label(RichText::new(title).font(semibold(13.0)));
+            ui.add(egui::Label::new(RichText::new(if sub.is_empty() { " ".into() } else { sub }).size(11.5).color(pal.text2)).truncate());
+        });
+    });
+}
+
+fn chip(ui: &mut egui::Ui, dot: Color32, text: &str) {
+    let pal = p();
+    egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.0, dot);
+            ui.label(RichText::new(text).size(12.5).color(pal.text));
+        });
+    });
+}
+
+/// У рядку з перенесенням: якщо плитка такої ширини вже не влазить — новий рядок.
+fn wrap_for(ui: &mut egui::Ui, w: f32) {
+    if ui.available_size_before_wrap().x < w {
+        ui.end_row();
+    }
+}
+
+fn text_w(ui: &egui::Ui, s: &str) -> f32 {
+    ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(13.5), Color32::WHITE).size().x
+}
+
+fn quick_tile(ui: &mut egui::Ui, icon: fn(&egui::Painter, egui::Pos2, Color32), label: &str, active: bool) -> egui::Response {
+    let pal = p();
+    let fill = if active { pal.accent } else { pal.group };
+    let tc = if active { Color32::WHITE } else { pal.text };
+    let resp = egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+            icon(ui.painter(), r.center(), tc);
+            ui.add(egui::Label::new(RichText::new(label).size(13.5).color(tc)).truncate());
+        });
+    }).response.interact(Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    if resp.hovered() && !active {
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(12), pal.hover);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_wifi(p: &egui::Painter, c: egui::Pos2, col: Color32) {
+    let base = c + egui::vec2(0.0, 6.0);
+    for r in [5.0f32, 9.5, 14.0] {
+        let pts: Vec<egui::Pos2> = (0..=12).map(|i| {
+            let a = std::f32::consts::PI * (1.25 + 0.5 * i as f32 / 12.0);
+            base + egui::vec2(a.cos() * r, a.sin() * r)
+        }).collect();
+        p.add(egui::Shape::line(pts, Stroke::new(1.8, col)));
+    }
+    p.circle_filled(base, 1.8, col);
+}
+
+fn paint_bt(p: &egui::Painter, c: egui::Pos2, col: Color32) {
+    let v = |x: f32, y: f32| c + egui::vec2(x, y);
+    p.add(egui::Shape::line(vec![v(-4.5, -4.0), v(4.0, 3.5), v(0.0, 7.5), v(0.0, -7.5), v(4.0, -3.5), v(-4.5, 4.0)], Stroke::new(1.7, col)));
+}
+
+fn paint_mouse(p: &egui::Painter, c: egui::Pos2, col: Color32, level: Option<u8>) {
+    let body = egui::Rect::from_center_size(c, egui::vec2(10.0, 15.0));
+    if let Some(l) = level {
+        // заповнення знизу — рівень заряду
+        let h = body.height() * l.min(100) as f32 / 100.0;
+        let fill = egui::Rect::from_min_max(egui::pos2(body.left(), body.bottom() - h), body.max);
+        p.rect_filled(fill.intersect(body), CornerRadius::same(5), col.gamma_multiply(0.45));
+    }
+    p.rect_stroke(body, CornerRadius::same(5), Stroke::new(1.3, col), egui::StrokeKind::Inside);
+    p.line_segment([egui::pos2(c.x, body.top() + 2.5), egui::pos2(c.x, body.top() + 6.0)], Stroke::new(1.3, col));
+}
+
+fn action_tile(ui: &mut egui::Ui, glyph: &str, label: &str, active: bool) -> egui::Response {
+    let pal = p();
+    let fill = if active { pal.accent } else { pal.group };
+    let tc = if active { Color32::WHITE } else { pal.text };
+    let resp = egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(glyph).size(16.0).color(tc));
+            ui.label(RichText::new(label).size(13.5).color(tc));
+        });
+    }).response.interact(Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if resp.hovered() && !active {
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(12), pal.hover);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+impl eframe::App for Hub {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_external(ctx);
+        if let Some(t) = self.pending_taskbar.take() {
+            effects::set_taskbar(t);
+        }
+        if self.visible && self.mode == Mode::Settings {
+            if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+                self.set.size = r.size();
+            }
+        }
+        if self.visible && self.mode != Mode::Settings && self.dragging {
+            if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                self.dragged_to = Some(r.min);
+            }
+        }
+        if self.visible {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose); // Alt+F4 лише ховає
+                self.hide(ctx);
+            }
+            let focused = ctx.input(|i| i.viewport().focused);
+            if focused == Some(false) && self.mode != Mode::Settings && config::get().hide_on_blur
+                && self.shown_at.elapsed() > Duration::from_millis(400) {
+                self.hide(ctx); // клік повз вікно
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // у налаштуваннях Esc не закриває вікно (як у macOS) — є кнопка-«світлофор»
+        if self.mode != Mode::Settings && ui.input(|i| i.key_pressed(Key::Escape)) {
+            if self.job.is_some() && self.mode == Mode::Launcher {
+                self.stop_job();
+                self.focus_input = true;
+            } else {
+                self.hide(&ctx);
+            }
+        }
+        let pal = p();
+        let cfg = config::get();
+        let radius = if cfg.vibrancy { 8 } else { 14 };
+        // лаунчер рухається, якщо тягнути за будь-яке вільне місце (фон, підписи, нижня панель);
+        // кнопки, поля й рядки результатів зверху — їх це не зачіпає. Подвійний клік — назад у центр.
+        if self.mode != Mode::Settings {
+            let bg = ui.interact(ui.max_rect(), ui.make_persistent_id("launcher-move"), Sense::click_and_drag());
+            if bg.drag_started() {
+                self.dragging = true;
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            if bg.double_clicked() {
+                self.dragging = false;
+                self.dragged_to = None;
+                let mut c = (*config::get()).clone();
+                c.launcher_pos = None;
+                let _ = config::set(c);
+                let m = self.mode;
+                let q = std::mem::take(&mut self.query);
+                self.pending_query = Some(q);
+                self.show(&ctx, m);
+            }
+            // ручка-підказка зверху по центру (на передньому шарі, поверх фону вікна)
+            let r = ui.max_rect();
+            let grip = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 6.0), egui::vec2(36.0, 4.0));
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("grip")))
+                .rect_filled(grip, CornerRadius::same(2), pal.text3.gamma_multiply(if bg.hovered() { 0.9 } else { 0.5 }));
+            if bg.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+        egui::Frame::new()
+            .fill(pal.window)
+            .stroke(if cfg.vibrancy { Stroke::NONE } else { Stroke::new(1.0, pal.border) })
+            .corner_radius(CornerRadius::same(radius))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                match self.mode {
+                    Mode::Launcher => self.launcher(ui),
+                    Mode::Text => self.text_actions(ui),
+                    Mode::Settings => settings::view(self, ui),
+                }
+            });
+        if let Some((_, t)) = &self.notice {
+            if t.elapsed() >= Duration::from_secs(2) {
+                self.notice = None;
+            }
+        }
+    }
+
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0] // прозорі кути навколо заокругленої рамки
+    }
+}
+
+fn single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "Local\\Hub-rs\0".encode_utf16().collect();
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        !h.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+fn main() -> eframe::Result {
+    // службовий режим для збірки: hub.exe --export-icon assets\hub.ico
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--export-icon") {
+        if let Some(p) = args.get(i + 1) {
+            let _ = std::fs::write(p, icon::ico(&[16, 20, 24, 32, 40, 48, 64, 128, 256], icon::BLUE));
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--register-shell") {
+        let _ = ctxmenu::register();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--unregister-shell") {
+        ctxmenu::unregister();
+        return Ok(());
+    }
+    let from_menu = ctxmenu::enqueue_from_args();
+    if !single_instance() {
+        if from_menu {
+            ctxmenu::signal(); // хаб уже працює — він сам забере запит
+        }
+        return Ok(());
+    }
+    // вікна консолі немає — паніки пишемо в hub.log
+    std::panic::set_hook(Box::new(|info| {
+        let line = format!("{:?} PANIC {info}\n", std::time::SystemTime::now());
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(config::data_dir().join("hub.log"))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    }));
+    let cfg = config::get();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Хаб")
+            .with_inner_size([W, H])
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_visible(false)
+            .with_icon(egui::IconData { rgba: icon::draw(64, icon::BLUE), width: 64, height: 64 }),
+        ..Default::default()
+    };
+    eframe::run_native("Хаб", options, Box::new(move |cc| {
+        let ctx = cc.egui_ctx.clone();
+        let _ = CTX.set(ctx.clone());
+        ctxmenu::watch(|verb, paths| post(Request::Context { verb, paths }));
+        theme::setup_fonts(&ctx);
+        theme::apply(&ctx, &cfg);
+        let _ = gamma::init(cfg.display_custom, cfg.gamma_params());
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    effects::HWND.store(w.hwnd.get(), Ordering::Relaxed);
+                }
+            }
+        }
+
+        // гарячі клавіші: неправильна чи зайнята комбінація не зупиняє програму — береться типова
+        use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+        let manager = GlobalHotKeyManager::new()?;
+        let defaults = config::Config::default();
+        let mut hk_error = None;
+        let mut reg = |s: &str, fallback: &str| -> (HotKey, String) {
+            if let Ok(k) = s.parse::<HotKey>() {
+                if manager.register(k).is_ok() {
+                    return (k, s.to_string());
+                }
+            }
+            hk_error = Some(format!("Не вдалося зареєструвати «{s}» — використано «{fallback}»"));
+            let k: HotKey = fallback.parse().expect("типова комбінація");
+            let _ = manager.register(k);
+            (k, fallback.to_string())
+        };
+        let launch = reg(&cfg.hotkey_launcher, &defaults.hotkey_launcher);
+        let text = reg(&cfg.hotkey_text, &defaults.hotkey_text);
+        ID_LAUNCH.store(launch.0.id(), Ordering::Relaxed);
+        ID_TEXT.store(text.0.id(), Ordering::Relaxed);
+        GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+            if e.state != HotKeyState::Pressed {
+                return;
+            }
+            if e.id == ID_LAUNCH.load(Ordering::Relaxed) {
+                post(Request::Launcher);
+            } else if e.id == ID_TEXT.load(Ordering::Relaxed) {
+                // копіювання виділеного — не в потоці подій (там чекаємо відпускання клавіш)
+                std::thread::spawn(|| {
+                    let (text, hwnd) = clip::copy_selection();
+                    post(Request::Text { text, hwnd });
+                });
+            }
+        }));
+
+        // трей
+        let open = MenuItem::new(format!("Відкрити ({})", launch.1), true, None);
+        let game = CheckMenuItem::new("Ігровий режим", true, false, None);
+        let settings_item = MenuItem::new("Налаштування…", true, None);
+        let quit = MenuItem::new("Вийти", true, None);
+        let menu = Menu::new();
+        menu.append_items(&[&open, &game, &PredefinedMenuItem::separator(), &settings_item, &PredefinedMenuItem::separator(), &quit])?;
+        let tray = TrayIconBuilder::new()
+            .with_tooltip(format!("Хаб — {} / {}", launch.1, text.1))
+            .with_icon(tray_icon::Icon::from_rgba(icon::draw(32, icon::BLUE), 32, 32)?)
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .build()?;
+        TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
+            if let TrayIconEvent::Click { button: tray_icon::MouseButton::Left,
+                                          button_state: tray_icon::MouseButtonState::Up, .. } = e {
+                post(Request::Launcher);
+            }
+        }));
+        MenuEvent::set_event_handler(Some(Arc::new(|e: MenuEvent| {
+            MENU.lock().unwrap().push(e.id);
+            wake();
+        })));
+
+        let index = Arc::new(Mutex::new(apps::Index::default()));
+        apps::spawn_index(index.clone());
+        let status = Arc::new(Mutex::new(sysmon::Status::default()));
+        let monitor_on = Arc::new(AtomicBool::new(false));
+        sysmon::spawn(status.clone(), monitor_on.clone(), wake);
+
+        // для перевірки без гарячих клавіш: hub.exe --show [запит] | --text "текст" | --settings [сторінка]
+        let args: Vec<String> = std::env::args().collect();
+        let mut prefill = String::new();
+        let mut set = settings::State::new(hk_error);
+        match args.get(1).map(String::as_str) {
+            Some("--show") => {
+                prefill = args[2..].join(" ");
+                post(Request::Launcher);
+            }
+            Some("--settings") => {
+                if let Some(pg) = args.get(2) {
+                    set.goto(pg);
+                }
+                post(Request::Settings);
+            }
+            Some("--text") => post(Request::Text { text: Some(args[2..].join(" ")), hwnd: 0 }),
+            _ => {}
+        }
+
+        Ok(Box::new(Hub {
+            ids: [open.id().clone(), game.id().clone(), settings_item.id().clone(), quit.id().clone()],
+            menu_open: open,
+            menu_game: game,
+            tray,
+            hk: Hotkeys { manager, launch, text },
+            index,
+            status,
+            monitor_on,
+            visible: false,
+            shown_at: Instant::now(),
+            mode: Mode::Launcher,
+            query: String::new(),
+            pending_query: (!prefill.is_empty()).then_some(prefill),
+            selected: 0,
+            scroll_to_sel: false,
+            focus_input: false,
+            source: None,
+            source_hwnd: 0,
+            custom: String::new(),
+            job: None,
+            game: false,
+            notice: None,
+            pending_taskbar: None,
+            tray_tex: Default::default(),
+            files: vec![],
+            agent_task: false,
+            dragged_to: None,
+            dragging: false,
+            set,
+        }))
+    }))
+}
