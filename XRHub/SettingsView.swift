@@ -8,7 +8,7 @@ struct SettingsView: View {
     @AppStorage(Key.pcIP) private var pcIP = "192.168.1.3"
     @AppStorage(Key.pcMAC) private var pcMAC = ""
     @AppStorage(Key.broadcast) private var broadcast = "192.168.1.255"
-    @AppStorage(Key.pcPorts) private var pcPorts = "445,3389,8080,135"
+    @AppStorage(Key.pcPorts) private var pcPorts = "7680,445,3389,8080,135"
     @AppStorage(Key.marstekIP) private var marstekIP = "192.168.1.2"
     @AppStorage(Key.gatewayURL) private var gatewayURL = "http://192.168.1.3:8080"
     @AppStorage(Key.wakeShortcut) private var wakeShortcut = "Розбудити ПК"
@@ -37,7 +37,7 @@ struct SettingsView: View {
                     field("Broadcast", $broadcast, .decimalPad)
                     field("Порти перевірки", $pcPorts, .numbersAndPunctuation)
                 } header: { Text("ПК") } footer: {
-                    Text("ПК вважається увімкненим, якщо відповідає хоча б один порт.")
+                    Text("ПК вважається увімкненим, якщо відповідає ping, шлюз або хоча б один порт. 7680 — служба оптимізації доставки Windows, зазвичай відкрита.")
                 }
 
                 Section {

@@ -109,7 +109,9 @@ final class HubModel: ObservableObject {
     func refreshPC() async {
         let ip = Cfg.pcIP
         guard !ip.isEmpty else { pcOnline = nil; return }
-        let online = await Net.anyOpen(host: ip, ports: Cfg.pcPorts)
+        var online = await Net.anyOpen(host: ip, ports: Cfg.pcPorts)
+        if !online { online = await Net.ping(host: ip) }
+        if !online, gatewayAlive { online = true }
         if pcOnline != nil && online != pcOnline { add(online ? "ПК з'явився в мережі" : "ПК зник з мережі") }
         pcOnline = online
     }
@@ -178,13 +180,24 @@ final class HubModel: ObservableObject {
         }
     }
 
+    /// Шлюз відповів нещодавно — значить ПК точно увімкнений і станцію напряму чіпати не можна.
+    private var lastGatewayOK = Date.distantPast
+    private var gatewayAlive: Bool { Date().timeIntervalSince(lastGatewayOK) < 90 }
+
     func refreshStation() async {
-        if pcOnline == true, !Cfg.gatewayURL.isEmpty, let info = try? await Gateway.read(baseURL: Cfg.gatewayURL) {
+        if !Cfg.gatewayURL.isEmpty, let info = try? await Gateway.read(baseURL: Cfg.gatewayURL) {
+            lastGatewayOK = Date()
+            if pcOnline != true { pcOnline = true }
             station = info
             stationError = nil
             return
         }
         guard !Cfg.marstekIP.isEmpty else { return }
+        // ПК увімкнений, але шлюз мовчить: краще не опитувати станцію паралельно з можливим іншим клієнтом
+        if pcOnline == true {
+            stationError = "ПК увімкнений, шлюз не відповідає"
+            return
+        }
         do {
             station = try await marstek.readDirect(host: Cfg.marstekIP)
             stationError = nil
@@ -201,7 +214,10 @@ final class HubModel: ObservableObject {
             lines.append("Заряд: \(soc)%\(usable)")
         }
         if let p = s.batPower { lines.append("Батарея: \(Int(p)) Вт") }
-        if let p = s.gridPower { lines.append("Мережа: \(Int(p)) Вт") }
+        if let p = s.gridPower {
+            let w = Int(abs(p))
+            lines.append(p < 0 ? "Мережа → станція: \(w) Вт (заряджається)" : "Мережа: \(w) Вт")
+        }
         if let p = s.backupPower { lines.append("Резервний вихід: \(Int(p)) Вт") }
         if let t = s.temp { lines.append("Температура: \(String(format: "%.0f", t)) °C") }
         lines.append("<i>\(s.source), \(fmtTime(s.at))</i>")

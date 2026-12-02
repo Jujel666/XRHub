@@ -26,7 +26,7 @@ enum Defaults {
         Key.pcIP: "192.168.1.3",
         Key.pcMAC: "",
         Key.broadcast: "192.168.1.255",
-        Key.pcPorts: "445,3389,8080,135",
+        Key.pcPorts: "7680,445,3389,8080,135",
         Key.marstekIP: "192.168.1.2",
         Key.gatewayURL: "http://192.168.1.3:8080",
         Key.wakeShortcut: "Розбудити ПК",

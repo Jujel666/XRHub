@@ -40,6 +40,57 @@ enum Net {
         }
     }
 
+    /// ICMP echo через SOCK_DGRAM (дозволено iOS без root). Windows може його блокувати — тоді просто false.
+    static func ping(host: String, timeout: TimeInterval = 1.5) async -> Bool {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                cont.resume(returning: pingSync(host: host, timeout: timeout))
+            }
+        }
+    }
+
+    private static func pingSync(host: String, timeout: TimeInterval) -> Bool {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { return false }
+        var pkt: [UInt8] = [8, 0, 0, 0, 0x58, 0x52, 0, 1] + Array("xrhub-ping".utf8)
+        var sum: UInt32 = 0
+        stride(from: 0, to: pkt.count, by: 2).forEach { i in
+            sum += UInt32(pkt[i]) << 8 | UInt32(i + 1 < pkt.count ? pkt[i + 1] : 0)
+        }
+        while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        let cs = ~UInt16(sum)
+        pkt[2] = UInt8(cs >> 8); pkt[3] = UInt8(cs & 0xFF)
+        let sent = pkt.withUnsafeBytes { buf in
+            withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(fd, buf.baseAddress, buf.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == pkt.count else { return false }
+        var buf = [UInt8](repeating: 0, count: 256)
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            var from = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let n = withUnsafeMutablePointer(to: &from) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buf, buf.count, 0, $0, &len) }
+            }
+            if n <= 0 { return false }
+            guard from.sin_addr.s_addr == addr.sin_addr.s_addr else { continue }
+            let off = (buf[0] >> 4) == 4 ? Int(buf[0] & 0x0F) * 4 : 0
+            if n > off, buf[off] == 0 { return true }   // echo reply
+        }
+        return false
+    }
+
     static func anyOpen(host: String, ports: [UInt16]) async -> Bool {
         await withTaskGroup(of: Bool.self) { group in
             for port in ports { group.addTask { await probe(host: host, port: port) } }
