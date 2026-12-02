@@ -472,6 +472,10 @@ fn launcher(hub: &mut Hub, ui: &mut Ui) {
             w::toggle(ui, &mut s.draft.mouse_battery);
         });
         divider(ui);
+        row(ui, "Зарядна станція", "Адреса шлюзу Marstek (marstek-local), напр. http://127.0.0.1:8080; порожньо — не показувати", |ui| {
+            text_field(ui, &mut s.draft.station_url, 220.0, "http://127.0.0.1:8080");
+        });
+        divider(ui);
         row(ui, "Меню «Хаб» у Провіднику", "Правий клік по файлу, папці чи робочому столу: запитати ШІ, доручити агенту… \
 (у Windows 11 — у «Показати більше параметрів»)", |ui| {
             if s.shell_win11 {

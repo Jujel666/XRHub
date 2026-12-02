@@ -42,6 +42,8 @@ pub struct Config {
     pub quick_radios: bool,
     /// заряд мишки (з програми AJ159) у нижньому рядку
     pub mouse_battery: bool,
+    /// адреса локального шлюзу зарядної станції Marstek (напр. http://127.0.0.1:8080); порожньо — не показувати
+    pub station_url: String,
     // ШІ
     pub lm_base_url: String,
     pub lm_model: String,
@@ -89,6 +91,7 @@ impl Default for Config {
             tray_style: "button".into(),
             quick_radios: true,
             mouse_battery: true,
+            station_url: String::new(),
             lm_base_url: "http://127.0.0.1:1234".into(),
             lm_model: "auto".into(),
             lm_fallback_model: String::new(),

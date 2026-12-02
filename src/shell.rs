@@ -389,6 +389,56 @@ pub fn open_settings(page: &str) {
     let _ = std::process::Command::new("cmd").args(["/C", "start", "", page]).creation_flags(0x0800_0000).spawn();
 }
 
+// ---------------------------------------------------------------- зарядна станція (Marstek)
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Station {
+    /// відсоток доступного заряду (з урахуванням буфера), або SOC
+    pub pct: Option<f32>,
+    pub soc: Option<f32>,
+    /// charging | discharging | bypass | full | idle | offline
+    pub code: String,
+    pub label: String,
+    pub online: bool,
+    pub ups: bool,
+    pub offgrid_w: f32,
+    pub ongrid_w: f32,
+    pub temp: Option<f32>,
+    pub secs_left: Option<u64>,
+    pub secs_full: Option<u64>,
+}
+
+/// Стан станції з локального шлюзу marstek-local (GET /api/state, без токена). None — шлюз не відповідає.
+pub fn station(url: &str) -> Option<Station> {
+    let url = url.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return None;
+    }
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_millis(1500)).build();
+    let v: serde_json::Value = serde_json::from_str(&agent.get(&format!("{url}/api/state")).call().ok()?.into_string().ok()?).ok()?;
+    let (s, e, sy) = (&v["summary"], &v["estimate"], &v["system"]);
+    let f = |x: &serde_json::Value| x.as_f64().map(|n| n as f32);
+    let soc = f(&e["soc_fine"]).or(f(&s["soc"]));
+    Some(Station {
+        pct: f(&e["usable_pct"]).or(f(&s["usable_pct"])).or(soc),
+        soc,
+        code: sy["code"].as_str().unwrap_or("").to_string(),
+        label: sy["label"].as_str().unwrap_or("").to_string(),
+        online: v["online"].as_bool().unwrap_or(false),
+        ups: s["ups_mode"].as_bool().unwrap_or(false),
+        offgrid_w: f(&s["offgrid_power"]).unwrap_or(0.0),
+        ongrid_w: f(&s["ongrid_power"]).unwrap_or(0.0),
+        temp: f(&s["bat_temp"]),
+        secs_left: e["seconds_to_empty"].as_u64().or(e["seconds_backup"].as_u64()),
+        secs_full: e["seconds_to_full"].as_u64(),
+    })
+}
+
+pub fn open_url(url: &str) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url.trim()]).creation_flags(0x0800_0000).spawn();
+}
+
 // ---------------------------------------------------------------- мишка (AJ159)
 
 #[derive(Clone, PartialEq, Debug)]

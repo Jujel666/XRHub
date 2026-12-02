@@ -962,6 +962,9 @@ impl Hub {
                 ui.painter().image(self.set.logo(ui.ctx()).id(), r,
                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                 ui.label(RichText::new("Хаб").size(12.5).color(pal.text2));
+                if !config::get().station_url.trim().is_empty() {
+                    self.station_chip(ui);
+                }
                 if config::get().mouse_battery {
                     self.mouse_chip(ui);
                 }
@@ -985,6 +988,60 @@ impl Hub {
     }
 
     /// Заряд мишки з програми AJ159 — те саме значення, що в її треї. Клік відкриває програму.
+/// Заряд зарядної станції (шлюз marstek-local). Клік відкриває її веб-панель.
+    fn station_chip(&self, ui: &mut egui::Ui) {
+        let pal = p();
+        let st = self.status.lock().unwrap().station.clone();
+        let dur = |s: u64| if s >= 3600 { format!("{} год {:02} хв", s / 3600, s % 3600 / 60) } else { format!("{} хв", s / 60) };
+        let (text, color, level, tip) = match &st {
+            None => ("—".to_string(), pal.text3, None, "Шлюз станції не відповідає".to_string()),
+            Some(s) if !s.online => ("—".to_string(), pal.text3, s.pct, "Станція не на зв'язку зі шлюзом".to_string()),
+            Some(s) => {
+                let pct = s.pct.unwrap_or(0.0);
+                let (color, mark) = match s.code.as_str() {
+                    "charging" => (pal.green, " ⚡"),
+                    "full" => (pal.green, ""),
+                    "discharging" => (if pct <= 20.0 { pal.red } else { pal.orange }, " ↓"),
+                    _ => (if pct <= 20.0 { pal.red } else { pal.text2 }, ""),
+                };
+                let mut tip = format!("Станція: {}", if s.label.is_empty() { &s.code } else { &s.label });
+                if s.code == "discharging" && s.ups {
+                    tip += " — світла немає";
+                } else if s.code == "bypass" {
+                    tip += " — світло є, батарея в резерві";
+                }
+                tip += &format!("\nЗаряд: {:.0}% доступного", pct);
+                if let Some(soc) = s.soc {
+                    tip += &format!(" (SOC {:.0}%)", soc);
+                }
+                if let Some(t) = s.temp {
+                    tip += &format!(" · {t:.0} °C");
+                }
+                tip += &format!("\nBackup-вихід: {:.0} W · мережа: {:.0} W", s.offgrid_w, s.ongrid_w);
+                if s.code == "discharging" {
+                    if let Some(l) = s.secs_left {
+                        tip += &format!("\nВистачить ≈ {}", dur(l));
+                    }
+                }
+                if let Some(f) = s.secs_full.filter(|_| s.code == "charging") {
+                    tip += &format!("\nДо повного ≈ {}", dur(f));
+                }
+                (format!("{:.0}%{mark}", pct), color, s.pct, tip)
+            }
+        };
+        ui.add_space(6.0);
+        let resp = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 16.0), Sense::hover());
+            paint_battery(ui.painter(), r.center(), color, level);
+            ui.label(RichText::new(text).size(12.5).color(color));
+        }).response.interact(Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Заряд станції"));
+        if resp.on_hover_text(format!("{tip}\nКлік — відкрити панель станції")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            shell::open_url(&config::get().station_url);
+        }
+    }
+
     fn mouse_chip(&self, ui: &mut egui::Ui) {
         let pal = p();
         let m = self.status.lock().unwrap().mouse.clone();
@@ -1323,6 +1380,21 @@ fn paint_wifi(p: &egui::Painter, c: egui::Pos2, col: Color32) {
 fn paint_bt(p: &egui::Painter, c: egui::Pos2, col: Color32) {
     let v = |x: f32, y: f32| c + egui::vec2(x, y);
     p.add(egui::Shape::line(vec![v(-4.5, -4.0), v(4.0, 3.5), v(0.0, 7.5), v(0.0, -7.5), v(4.0, -3.5), v(-4.5, 4.0)], Stroke::new(1.7, col)));
+}
+
+/// Батарея (горизонтальна) із заповненням за рівнем заряду.
+fn paint_battery(p: &egui::Painter, c: egui::Pos2, col: Color32, level: Option<f32>) {
+    let body = egui::Rect::from_center_size(c - egui::vec2(1.0, 0.0), egui::vec2(15.0, 9.0));
+    p.rect_stroke(body, CornerRadius::same(2), Stroke::new(1.3, col), egui::StrokeKind::Inside);
+    let cap = egui::Rect::from_min_max(egui::pos2(body.right(), c.y - 2.0), egui::pos2(body.right() + 2.0, c.y + 2.0));
+    p.rect_filled(cap, CornerRadius::same(1), col);
+    if let Some(l) = level {
+        let inner = body.shrink(2.5);
+        let w = inner.width() * (l / 100.0).clamp(0.0, 1.0);
+        if w > 0.5 {
+            p.rect_filled(egui::Rect::from_min_size(inner.min, egui::vec2(w, inner.height())), CornerRadius::same(1), col);
+        }
+    }
 }
 
 fn paint_mouse(p: &egui::Painter, c: egui::Pos2, col: Color32, level: Option<u8>) {

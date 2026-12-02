@@ -20,6 +20,7 @@ pub struct Status {
     pub tray: Vec<crate::shell::TrayApp>,
     pub radios: crate::shell::Radios,
     pub mouse: Option<crate::shell::Mouse>,
+    pub station: Option<crate::shell::Station>,
 }
 
 #[derive(Clone)]
@@ -91,6 +92,7 @@ pub fn spawn(out: Arc<Mutex<Status>>, active: Arc<AtomicBool>, repaint: impl Fn(
                     }
                     s.radios = crate::shell::radios();
                     s.mouse = crate::shell::mouse();
+                    s.station = crate::shell::station(&cfg.station_url);
                 }
             }
             repaint();
