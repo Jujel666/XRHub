@@ -1,0 +1,292 @@
+import Foundation
+import UIKit
+
+@MainActor
+final class HubModel: ObservableObject {
+    @Published var pcOnline: Bool?
+    @Published var station: StationInfo?
+    @Published var stationError: String?
+    @Published var gridOn: Bool?
+    @Published var botState = "не запущено"
+    @Published var log: [String] = []
+    @Published var waking = false
+
+    private let tg = Telegram()
+    private let marstek = MarstekClient()
+    private var started = false
+    private var outageTask: Task<Void, Never>?
+
+    // MARK: - Запуск
+
+    func start() {
+        guard !started else { return }
+        started = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        NotificationCenter.default.addObserver(
+            forName: UIDevice.batteryStateDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.powerChanged() }
+        }
+        powerChanged(initial: true)
+        Task { await botLoop() }
+        Task { await pcLoop() }
+        Task { await stationLoop() }
+        add("XR Hub запущено")
+    }
+
+    func add(_ line: String) {
+        log.insert("\(fmtTime(Date()))  \(line)", at: 0)
+        if log.count > 60 { log.removeLast(log.count - 60) }
+    }
+
+    // MARK: - Світло (стан зарядки XR)
+
+    private var isCharging: Bool? {
+        switch UIDevice.current.batteryState {
+        case .charging, .full: return true
+        case .unplugged: return false
+        default: return nil
+        }
+    }
+
+    private func powerChanged(initial: Bool = false) {
+        guard let on = isCharging, on != gridOn else { return }
+        gridOn = on
+        if on {
+            outageTask?.cancel()
+            let start = Cfg.outageStart
+            let wasNotified = Cfg.outageNotified
+            Cfg.outageStart = nil
+            Cfg.outageNotified = false
+            if let start {
+                let dur = fmtDuration(Date().timeIntervalSince(start))
+                add("Світло є (не було \(dur))")
+                if wasNotified && Cfg.notifyPower {
+                    notifyOwner("✅ <b>Світло з'явилось</b> о \(fmtTime(Date())).\nНе було \(dur).")
+                }
+            }
+        } else {
+            if Cfg.outageStart == nil { Cfg.outageStart = Date() }
+            add("Зарядка XR від'єдналась — схоже, світла немає")
+            scheduleOutageNotice()
+        }
+        _ = initial
+    }
+
+    private func scheduleOutageNotice() {
+        outageTask?.cancel()
+        guard !Cfg.outageNotified else { return }
+        let delay = Cfg.notifyDelay
+        outageTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay) * 60 * 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard self.gridOn == false, let start = Cfg.outageStart, !Cfg.outageNotified else { return }
+            Cfg.outageNotified = true
+            if Cfg.notifyPower {
+                let battery = Int(UIDevice.current.batteryLevel * 100)
+                self.notifyOwner("⚠️ <b>Світло зникло</b> о \(fmtTime(start)).\nXR на батареї: \(battery)%.")
+            }
+        }
+    }
+
+    var outageText: String {
+        guard let gridOn else { return "невідомо" }
+        if gridOn { return "є" }
+        if let s = Cfg.outageStart { return "немає вже \(fmtDuration(Date().timeIntervalSince(s)))" }
+        return "немає"
+    }
+
+    // MARK: - ПК
+
+    private func pcLoop() async {
+        while true {
+            await refreshPC()
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+        }
+    }
+
+    func refreshPC() async {
+        let ip = Cfg.pcIP
+        guard !ip.isEmpty else { pcOnline = nil; return }
+        let online = await Net.anyOpen(host: ip, ports: Cfg.pcPorts)
+        if pcOnline != nil && online != pcOnline { add(online ? "ПК з'явився в мережі" : "ПК зник з мережі") }
+        pcOnline = online
+    }
+
+    /// Надсилає magic packet напряму і (якщо ввімкнено) через «Команди», потім чекає на ПК до 3 хв.
+    func wakePC(reportTo chat: Int64? = nil) async {
+        guard !waking else { return }
+        await refreshPC()
+        if pcOnline == true {
+            add("ПК вже увімкнений")
+            if let chat { await tg.send(token: Cfg.token, chat: chat, text: "🖥 ПК вже увімкнений.") }
+            return
+        }
+        waking = true
+        defer { waking = false }
+        let direct = Net.sendMagicPacket(mac: Cfg.pcMAC, targets: [Cfg.broadcast, Cfg.pcIP])
+        add(direct ? "Magic packet надіслано напряму" : "Прямий magic packet не пройшов (очікувано без entitlement)")
+        if Cfg.useShortcut { runWakeShortcut() }
+        if let chat { await tg.send(token: Cfg.token, chat: chat, text: "⚡ Буджу ПК… Чекаю до 3 хв.") }
+
+        let started = Date()
+        for _ in 0..<18 {
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            await refreshPC()
+            if pcOnline == true {
+                let secs = Int(Date().timeIntervalSince(started))
+                add("ПК увімкнувся за \(secs) с")
+                if let chat { await tg.send(token: Cfg.token, chat: chat, text: "✅ ПК увімкнувся (≈\(secs) с).") }
+                return
+            }
+        }
+        add("ПК не відповів за 3 хв")
+        if let chat {
+            await tg.send(token: Cfg.token, chat: chat, text: "❌ ПК не відповів за 3 хв. Перевір WoL у BIOS/Windows і команду «\(Cfg.wakeShortcut)».")
+        }
+    }
+
+    private func runWakeShortcut() {
+        let name = Cfg.wakeShortcut
+        var c = URLComponents(string: "shortcuts://x-callback-url/run-shortcut")!
+        c.queryItems = [
+            URLQueryItem(name: "name", value: name),
+            URLQueryItem(name: "x-success", value: "xrhub://wake-ok"),
+            URLQueryItem(name: "x-error", value: "xrhub://wake-fail"),
+        ]
+        guard let url = c.url else { return }
+        UIApplication.shared.open(url) { [weak self] ok in
+            Task { @MainActor in self?.add(ok ? "Запущено команду «\(name)»" : "Не вдалося відкрити «Команди»") }
+        }
+    }
+
+    func handleURL(_ url: URL) {
+        switch url.host {
+        case "wake-ok": add("«Команди»: magic packet надіслано")
+        case "wake-fail": add("«Команди»: помилка, перевір назву команди")
+        default: break
+        }
+    }
+
+    // MARK: - Станція
+
+    private func stationLoop() async {
+        while true {
+            await refreshStation()
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+        }
+    }
+
+    func refreshStation() async {
+        if pcOnline == true, !Cfg.gatewayURL.isEmpty, let info = try? await Gateway.read(baseURL: Cfg.gatewayURL) {
+            station = info
+            stationError = nil
+            return
+        }
+        guard !Cfg.marstekIP.isEmpty else { return }
+        do {
+            station = try await marstek.readDirect(host: Cfg.marstekIP)
+            stationError = nil
+        } catch {
+            stationError = error.localizedDescription
+        }
+    }
+
+    var stationText: String {
+        guard let s = station else { return "🔋 Даних від станції ще немає\(stationError.map { " (\($0))" } ?? "")." }
+        var lines = ["🔋 <b>Станція</b>"]
+        if let soc = s.soc {
+            let usable = s.usable(limit: Cfg.dodLimit).map { " · корисних \($0)%" } ?? ""
+            lines.append("Заряд: \(soc)%\(usable)")
+        }
+        if let p = s.batPower { lines.append("Батарея: \(Int(p)) Вт") }
+        if let p = s.gridPower { lines.append("Мережа: \(Int(p)) Вт") }
+        if let p = s.backupPower { lines.append("Резервний вихід: \(Int(p)) Вт") }
+        if let t = s.temp { lines.append("Температура: \(String(format: "%.0f", t)) °C") }
+        lines.append("<i>\(s.source), \(fmtTime(s.at))</i>")
+        return lines.joined(separator: "\n")
+    }
+
+    var statusText: String {
+        let pc: String
+        switch pcOnline {
+        case .some(true): pc = "🟢 увімкнений"
+        case .some(false): pc = "⚫️ вимкнений"
+        case .none: pc = "невідомо"
+        }
+        let battery = Int(UIDevice.current.batteryLevel * 100)
+        return """
+        📊 <b>Стан дому</b>
+        💡 Світло: \(outageText)
+        🖥 ПК: \(pc)
+        📱 XR: \(battery < 0 ? "?" : "\(battery)")%
+        """ + "\n\n" + stationText
+    }
+
+    // MARK: - Telegram-бот
+
+    private func notifyOwner(_ text: String) {
+        let owner = Cfg.owner
+        guard owner != 0 else { return }
+        Task { await tg.send(token: Cfg.token, chat: owner, text: text) }
+    }
+
+    private func botLoop() async {
+        while true {
+            let token = Cfg.token
+            guard !token.isEmpty else {
+                botState = "немає токена"
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                continue
+            }
+            do {
+                let updates = try await tg.getUpdates(token: token, offset: Cfg.tgOffset)
+                botState = Cfg.owner == 0 ? "чекає на прив'язку" : "працює"
+                for u in updates {
+                    Cfg.tgOffset = u.update_id + 1
+                    if let m = u.message { await handle(m, token: token) }
+                }
+            } catch {
+                botState = "помилка: \(error.localizedDescription)"
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
+    }
+
+    private func handle(_ m: TGMessage, token: String) async {
+        let text = (m.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let chat = m.chat.id
+
+        if Cfg.owner == 0 {
+            if text == "/start \(Cfg.pairCode)" || text == Cfg.pairCode {
+                Cfg.owner = chat
+                botState = "працює"
+                add("Бот прив'язано до чату \(chat)")
+                await tg.send(token: token, chat: chat, text: "🏠 XR Hub прив'язано. Кнопки внизу.")
+            } else {
+                await tg.send(token: token, chat: chat, text: "🔒 Надішли код з екрана XR: /start КОД", keyboard: false)
+            }
+            return
+        }
+        guard chat == Cfg.owner else { return }
+
+        switch text {
+        case "/start", "/menu":
+            await tg.send(token: token, chat: chat, text: "🏠 XR Hub на зв'язку.")
+        case Btn.wake, "/wake":
+            // окремою задачею, щоб бот не «зависав» на 3 хв очікування
+            Task { await self.wakePC(reportTo: chat) }
+        case Btn.status, "/status":
+            await refreshPC()
+            await tg.send(token: token, chat: chat, text: statusText)
+        case Btn.station, "/station":
+            await refreshStation()
+            await tg.send(token: token, chat: chat, text: stationText)
+        case Btn.power, "/power":
+            await tg.send(token: token, chat: chat, text: "💡 Світло: \(outageText)")
+        default:
+            await tg.send(token: token, chat: chat, text: "Не знаю такої команди. Користуйся кнопками.")
+        }
+    }
+}
