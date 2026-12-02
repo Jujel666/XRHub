@@ -5,6 +5,8 @@ edition = "2024"
 description = "Хаб — лаунчер, дії з текстом через локальну модель, стан ПК і швидкі налаштування Windows"
 license = "MIT OR Apache-2.0"
 authors = ["Jujel666"]
+repository = "https://github.com/Jujel666/XRHub"
+readme = "README.md"
 publish = false
 
 [dependencies]
