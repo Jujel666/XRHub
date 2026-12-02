@@ -22,10 +22,13 @@ struct TGChat: Decodable {
 
 enum Btn {
     static let wake = "⚡ Розбудити ПК"
+    static let shutdown = "⏻ Вимкнути ПК"
+    static let sleep = "😴 Сон"
+    static let cancel = "↩️ Скасувати вимкнення"
     static let status = "📊 Стан"
     static let station = "🔋 Станція"
     static let power = "💡 Світло"
-    static let keyboard: [[String]] = [[wake, status], [station, power]]
+    static let keyboard: [[String]] = [[wake, shutdown], [status, station], [power, sleep], [cancel]]
 }
 
 final class Telegram {

@@ -17,6 +17,8 @@ enum Key {
     static let notifyDelay = "notifyDelayMin"
     static let dodLimit = "dodLimit"
     static let notifyPower = "notifyPower"
+    static let agentPort = "agentPort"
+    static let agentToken = "agentToken"
     static let outageStart = "outageStart"
     static let outageNotified = "outageNotified"
 }
@@ -34,6 +36,7 @@ enum Defaults {
         Key.notifyDelay: 1,
         Key.dodLimit: 22,
         Key.notifyPower: true,
+        Key.agentPort: 8765,
     ]
 
     static func register() {
@@ -71,6 +74,12 @@ enum Cfg {
     static var notifyDelay: Int { max(0, d.integer(forKey: Key.notifyDelay)) }
     static var dodLimit: Int { min(90, max(0, d.integer(forKey: Key.dodLimit))) }
     static var notifyPower: Bool { d.bool(forKey: Key.notifyPower) }
+
+    static var agentPort: Int { d.integer(forKey: Key.agentPort) }
+    static var agentToken: String {
+        get { d.string(forKey: Key.agentToken) ?? "" }
+        set { d.set(newValue, forKey: Key.agentToken) }
+    }
 
     static var outageStart: Date? {
         get { d.object(forKey: Key.outageStart) as? Date }

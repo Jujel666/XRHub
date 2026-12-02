@@ -109,11 +109,56 @@ final class HubModel: ObservableObject {
     func refreshPC() async {
         let ip = Cfg.pcIP
         guard !ip.isEmpty else { pcOnline = nil; return }
-        var online = await Net.anyOpen(host: ip, ports: Cfg.pcPorts)
+        var online = false
+        if let paired = await Agent.ping() {
+            online = true
+            agentSeen = true
+            if Cfg.agentToken.isEmpty && !paired {
+                if await Agent.pair() { add("Агент на ПК прив'язано") }
+            }
+        } else {
+            agentSeen = false
+        }
+        if !online { online = await Net.anyOpen(host: ip, ports: Cfg.pcPorts) }
         if !online { online = await Net.ping(host: ip) }
         if !online, gatewayAlive { online = true }
         if pcOnline != nil && online != pcOnline { add(online ? "ПК з'явився в мережі" : "ПК зник з мережі") }
         pcOnline = online
+    }
+
+    @Published var agentSeen = false
+    private var shutdownAsked: Date?
+
+    /// Вимкнення / перезавантаження / сон через агента на ПК, потім чекаємо, поки ПК зникне з мережі.
+    func powerPC(_ action: String, reportTo chat: Int64? = nil) async {
+        let names = ["shutdown": "Вимкнення", "restart": "Перезавантаження", "sleep": "Сон", "cancel": "Скасування"]
+        let name = names[action] ?? action
+        do {
+            try await Agent.power(action)
+            add("\(name) ПК: команду прийнято")
+        } catch {
+            add("\(name) ПК: \(error.localizedDescription)")
+            if let chat { await tg.send(token: Cfg.token, chat: chat, text: "❌ \(name) не вдалося: \(error.localizedDescription)") }
+            return
+        }
+        guard let chat else { return }
+        switch action {
+        case "cancel":
+            await tg.send(token: Cfg.token, chat: chat, text: "↩️ Вимкнення скасовано.")
+        case "restart":
+            await tg.send(token: Cfg.token, chat: chat, text: "🔄 ПК перезавантажиться через 30 с.")
+        default:
+            let delay = action == "shutdown" ? "через 30 с (ще можна «\(Btn.cancel)»)" : "зараз"
+            await tg.send(token: Cfg.token, chat: chat, text: (action == "sleep" ? "😴" : "⏻") + " ПК вимкнеться \(delay).")
+            for _ in 0..<15 {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                await refreshPC()
+                if pcOnline == false {
+                    await tg.send(token: Cfg.token, chat: chat, text: "⚫️ ПК вимкнувся.")
+                    return
+                }
+            }
+        }
     }
 
     /// Надсилає magic packet напряму і (якщо ввімкнено) через «Команди», потім чекає на ПК до 3 хв.
@@ -236,6 +281,7 @@ final class HubModel: ObservableObject {
         📊 <b>Стан дому</b>
         💡 Світло: \(outageText)
         🖥 ПК: \(pc)
+        🛠 Агент на ПК: \(agentSeen ? (Cfg.agentToken.isEmpty ? "є, не прив'язаний" : "✅") : "не видно")
         📱 XR: \(battery < 0 ? "?" : "\(battery)")%
         """ + "\n\n" + stationText
     }
@@ -293,6 +339,27 @@ final class HubModel: ObservableObject {
         case Btn.wake, "/wake":
             // окремою задачею, щоб бот не «зависав» на 3 хв очікування
             Task { await self.wakePC(reportTo: chat) }
+        case Btn.shutdown, "/shutdown":
+            await refreshPC()
+            guard pcOnline == true else {
+                await tg.send(token: token, chat: chat, text: "⚫️ ПК і так вимкнений.")
+                return
+            }
+            shutdownAsked = Date()
+            await tg.send(token: token, chat: chat, text: "⏻ Вимкнути ПК? Надішли <b>так</b> протягом 30 с.")
+        case "так", "Так", "ТАК", "yes":
+            guard let asked = shutdownAsked, Date().timeIntervalSince(asked) < 30 else {
+                await tg.send(token: token, chat: chat, text: "Немає дії, яку треба підтвердити.")
+                return
+            }
+            shutdownAsked = nil
+            Task { await self.powerPC("shutdown", reportTo: chat) }
+        case Btn.cancel, "/cancel":
+            Task { await self.powerPC("cancel", reportTo: chat) }
+        case Btn.sleep, "/sleep":
+            Task { await self.powerPC("sleep", reportTo: chat) }
+        case "/restart":
+            Task { await self.powerPC("restart", reportTo: chat) }
         case Btn.status, "/status":
             await refreshPC()
             await tg.send(token: token, chat: chat, text: statusText)

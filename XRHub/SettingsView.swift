@@ -16,6 +16,8 @@ struct SettingsView: View {
     @AppStorage(Key.notifyPower) private var notifyPower = true
     @AppStorage(Key.notifyDelay) private var notifyDelay = 1
     @AppStorage(Key.dodLimit) private var dodLimit = 22
+    @AppStorage(Key.agentPort) private var agentPort = 8765
+    @AppStorage(Key.agentToken) private var agentToken = ""
 
     var body: some View {
         NavigationStack {
@@ -36,6 +38,11 @@ struct SettingsView: View {
                     field("MAC", $pcMAC, .asciiCapable)
                     field("Broadcast", $broadcast, .decimalPad)
                     field("Порти перевірки", $pcPorts, .numbersAndPunctuation)
+                    Stepper("Порт агента: \(agentPort)", value: $agentPort, in: 1...65535)
+                    LabeledContent("Агент", value: agentToken.isEmpty ? "не прив'язаний" : "прив'язаний")
+                    if !agentToken.isEmpty {
+                        Button("Забути агента", role: .destructive) { agentToken = "" }
+                    }
                 } header: { Text("ПК") } footer: {
                     Text("ПК вважається увімкненим, якщо відповідає ping, шлюз або хоча б один порт. 7680 — служба оптимізації доставки Windows, зазвичай відкрита.")
                 }

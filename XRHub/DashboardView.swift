@@ -4,6 +4,7 @@ import UIKit
 struct DashboardView: View {
     @EnvironmentObject var hub: HubModel
     @State private var showSettings = false
+    @State private var confirmShutdown = false
     @State private var dimmed = false
     @State private var savedBrightness: CGFloat = 0.5
     @State private var now = Date()
@@ -66,14 +67,29 @@ struct DashboardView: View {
                 Label("ПК", systemImage: "desktopcomputer").font(.subheadline).foregroundStyle(.secondary)
                 Text(pcText).font(.title3.weight(.semibold))
                     .foregroundStyle(hub.pcOnline == true ? .green : .primary)
-                Button {
-                    Task { await hub.wakePC() }
-                } label: {
-                    Text(hub.waking ? "Буджу…" : "Розбудити")
-                        .frame(maxWidth: .infinity)
+                if hub.pcOnline == true {
+                    Button(role: .destructive) {
+                        confirmShutdown = true
+                    } label: {
+                        Text("Вимкнути").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .confirmationDialog("Вимкнути ПК?", isPresented: $confirmShutdown, titleVisibility: .visible) {
+                        Button("Вимкнути через 30 с", role: .destructive) { Task { await hub.powerPC("shutdown") } }
+                        Button("Сон") { Task { await hub.powerPC("sleep") } }
+                        Button("Перезавантажити") { Task { await hub.powerPC("restart") } }
+                        Button("Скасувати вимкнення") { Task { await hub.powerPC("cancel") } }
+                    }
+                } else {
+                    Button {
+                        Task { await hub.wakePC() }
+                    } label: {
+                        Text(hub.waking ? "Буджу…" : "Розбудити")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(hub.waking)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(hub.waking || hub.pcOnline == true)
             }
         }
     }
