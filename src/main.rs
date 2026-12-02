@@ -14,6 +14,7 @@ mod gamma;
 mod icon;
 mod llm;
 mod modules;
+mod rctrl;
 mod settings;
 mod shell;
 mod sysmon;
@@ -95,8 +96,67 @@ struct Job {
 
 struct Hotkeys {
     manager: GlobalHotKeyManager,
-    launch: (HotKey, String),
-    text: (HotKey, String),
+    /// (зареєстрована системна клавіша — None, якщо працює через хук правого Ctrl; текст комбінації)
+    launch: (Option<HotKey>, String),
+    text: (Option<HotKey>, String),
+    rctrl: bool,
+}
+
+/// Дія гарячої клавіші: 0 — відкрити хаб, 1 — дії з виділеним текстом.
+fn fire(i: usize) {
+    if i == 0 {
+        post(Request::Launcher);
+    } else {
+        // копіювання виділеного — не в потоці подій (там чекаємо відпускання клавіш)
+        std::thread::spawn(|| {
+            let (text, hwnd) = clip::copy_selection();
+            post(Request::Text { text, hwnd });
+        });
+    }
+}
+
+/// Як показувати комбінацію користувачу: з правим Ctrl — «Правий Ctrl+Space».
+pub fn shown_hotkey(s: &str) -> String {
+    if config::get().right_ctrl && rctrl::parse(s).is_some() {
+        s.replacen("Ctrl", "Правий Ctrl", 1)
+    } else {
+        s.to_string()
+    }
+}
+
+/// Зареєструвати обидві комбінації: з правим Ctrl — через хук, інші — системно.
+fn bind(m: &GlobalHotKeyManager, launch: &str, text: &str, rc: bool) -> Result<(Option<HotKey>, Option<HotKey>), String> {
+    let parse = |s: &str| s.parse::<HotKey>().map_err(|_| format!("«{s}» — невідома комбінація"));
+    let (l, t) = (parse(launch)?, parse(text)?);
+    if l.id() == t.id() {
+        return Err("Обидві дії не можуть мати однакову комбінацію".into());
+    }
+    let hook = |s: &str| if rc { rctrl::parse(s) } else { None };
+    let (hl, ht) = (hook(launch), hook(text));
+    let busy = || "Комбінацію вже використовує інша програма — обери іншу".to_string();
+    let gl = match hl {
+        Some(_) => None,
+        None => {
+            m.register(l).map_err(|_| busy())?;
+            Some(l)
+        }
+    };
+    let gt = match ht {
+        Some(_) => None,
+        None => {
+            if m.register(t).is_err() {
+                if let Some(k) = gl {
+                    let _ = m.unregister(k);
+                }
+                return Err(busy());
+            }
+            Some(t)
+        }
+    };
+    rctrl::set(hl, ht);
+    ID_LAUNCH.store(l.id(), Ordering::Relaxed);
+    ID_TEXT.store(t.id(), Ordering::Relaxed);
+    Ok((gl, gt))
 }
 
 struct Hub {
@@ -249,28 +309,30 @@ impl Hub {
     }
 
     /// Перереєструвати гарячі клавіші; у разі помилки старі залишаються.
-    fn apply_hotkeys(&mut self, launch: &str, text: &str) -> Result<(), String> {
-        let parse = |s: &str| s.parse::<HotKey>().map_err(|_| format!("«{s}» — невідома комбінація"));
-        let (l, t) = (parse(launch)?, parse(text)?);
-        if l.id() == t.id() {
-            return Err("Обидві дії не можуть мати однакову комбінацію".into());
-        }
+    fn apply_hotkeys(&mut self, launch: &str, text: &str, rc: bool) -> Result<(), String> {
         let m = &self.hk.manager;
-        let _ = m.unregister(self.hk.launch.0);
-        let _ = m.unregister(self.hk.text.0);
-        if m.register(l).is_err() || m.register(t).is_err() {
-            let _ = m.unregister(l);
-            let _ = m.unregister(t);
-            let _ = m.register(self.hk.launch.0);
-            let _ = m.register(self.hk.text.0);
-            return Err("Комбінацію вже використовує інша програма — обери іншу".into());
+        for k in [self.hk.launch.0, self.hk.text.0].into_iter().flatten() {
+            let _ = m.unregister(k);
         }
-        ID_LAUNCH.store(l.id(), Ordering::Relaxed);
-        ID_TEXT.store(t.id(), Ordering::Relaxed);
-        self.hk.launch = (l, launch.to_string());
-        self.hk.text = (t, text.to_string());
-        self.menu_open.set_text(format!("Відкрити ({launch})"));
-        let _ = self.tray.set_tooltip(Some(format!("Хаб — {launch} / {text}")));
+        match bind(m, launch, text, rc) {
+            Ok((l, t)) => {
+                self.hk.launch = (l, launch.to_string());
+                self.hk.text = (t, text.to_string());
+                self.hk.rctrl = rc;
+            }
+            Err(e) => {
+                // повертаємо попередні
+                let (ol, ot) = (self.hk.launch.1.clone(), self.hk.text.1.clone());
+                if let Ok((l, t)) = bind(m, &ol, &ot, self.hk.rctrl) {
+                    self.hk.launch.0 = l;
+                    self.hk.text.0 = t;
+                }
+                return Err(e);
+            }
+        }
+        let (sl, st) = (shown_hotkey(launch), shown_hotkey(text));
+        self.menu_open.set_text(format!("Відкрити ({sl})"));
+        let _ = self.tray.set_tooltip(Some(format!("Хаб — {sl} / {st}")));
         Ok(())
     }
 
@@ -941,7 +1003,7 @@ impl Hub {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for k in cfg.hotkey_text.split('+') {
+            for k in shown_hotkey(&cfg.hotkey_text).split('+') {
                 widgets::keycap(ui, k);
             }
             ui.label(RichText::new("— дії з виділеним текстом у будь-якій програмі").size(12.0).color(pal.text2));
@@ -1094,7 +1156,7 @@ impl Hub {
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("Нічого не виділено").font(semibold(18.0)));
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Виділи текст у будь-якій програмі й натисни {}.", cfg.hotkey_text))
+                    ui.label(RichText::new(format!("Виділи текст у будь-якій програмі й натисни {}.", shown_hotkey(&cfg.hotkey_text)))
                         .color(pal.text2));
                 });
                 return;
@@ -1604,45 +1666,39 @@ fn main() -> eframe::Result {
         let manager = GlobalHotKeyManager::new()?;
         let defaults = config::Config::default();
         let mut hk_error = None;
-        let mut reg = |s: &str, fallback: &str| -> (HotKey, String) {
-            if let Ok(k) = s.parse::<HotKey>() {
-                if manager.register(k).is_ok() {
-                    return (k, s.to_string());
-                }
+        let rc = cfg.right_ctrl;
+        let (mut ls, mut ts) = (cfg.hotkey_launcher.clone(), cfg.hotkey_text.clone());
+        let keys = match bind(&manager, &ls, &ts, rc) {
+            Ok(k) => k,
+            Err(e) => {
+                hk_error = Some(format!("{e} — використано типові комбінації"));
+                (ls, ts) = (defaults.hotkey_launcher.clone(), defaults.hotkey_text.clone());
+                bind(&manager, &ls, &ts, rc).unwrap_or((None, None))
             }
-            hk_error = Some(format!("Не вдалося зареєструвати «{s}» — використано «{fallback}»"));
-            let k: HotKey = fallback.parse().expect("типова комбінація");
-            let _ = manager.register(k);
-            (k, fallback.to_string())
         };
-        let launch = reg(&cfg.hotkey_launcher, &defaults.hotkey_launcher);
-        let text = reg(&cfg.hotkey_text, &defaults.hotkey_text);
-        ID_LAUNCH.store(launch.0.id(), Ordering::Relaxed);
-        ID_TEXT.store(text.0.id(), Ordering::Relaxed);
+        rctrl::spawn(fire);
+        let launch = (keys.0, ls);
+        let text = (keys.1, ts);
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
             if e.state != HotKeyState::Pressed {
                 return;
             }
             if e.id == ID_LAUNCH.load(Ordering::Relaxed) {
-                post(Request::Launcher);
+                fire(0);
             } else if e.id == ID_TEXT.load(Ordering::Relaxed) {
-                // копіювання виділеного — не в потоці подій (там чекаємо відпускання клавіш)
-                std::thread::spawn(|| {
-                    let (text, hwnd) = clip::copy_selection();
-                    post(Request::Text { text, hwnd });
-                });
+                fire(1);
             }
         }));
 
         // трей
-        let open = MenuItem::new(format!("Відкрити ({})", launch.1), true, None);
+        let open = MenuItem::new(format!("Відкрити ({})", shown_hotkey(&launch.1)), true, None);
         let game = CheckMenuItem::new("Ігровий режим", true, false, None);
         let settings_item = MenuItem::new("Налаштування…", true, None);
         let quit = MenuItem::new("Вийти", true, None);
         let menu = Menu::new();
         menu.append_items(&[&open, &game, &PredefinedMenuItem::separator(), &settings_item, &PredefinedMenuItem::separator(), &quit])?;
         let tray = TrayIconBuilder::new()
-            .with_tooltip(format!("Хаб — {} / {}", launch.1, text.1))
+            .with_tooltip(format!("Хаб — {} / {}", shown_hotkey(&launch.1), shown_hotkey(&text.1)))
             .with_icon(tray_icon::Icon::from_rgba(icon::draw(32, icon::BLUE), 32, 32)?)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
@@ -1688,7 +1744,7 @@ fn main() -> eframe::Result {
             menu_open: open,
             menu_game: game,
             tray,
-            hk: Hotkeys { manager, launch, text },
+            hk: Hotkeys { manager, launch, text, rctrl: rc },
             index,
             status,
             monitor_on,

@@ -25,6 +25,8 @@ pub struct Config {
     // загальні
     pub hotkey_launcher: String,
     pub hotkey_text: String,
+    /// комбінації з Ctrl спрацьовують лише від правого Ctrl (лівий лишається програмам)
+    pub right_ctrl: bool,
     pub hide_on_blur: bool,
     // вигляд
     pub theme: String,  // system | light | dark
@@ -78,7 +80,8 @@ impl Default for Config {
         let a = |name: &str, prompt: &str, paste: bool| Action { name: name.into(), prompt: prompt.into(), paste };
         Config {
             hotkey_launcher: "Ctrl+Space".into(),
-            hotkey_text: "Ctrl+Shift+Space".into(),
+            hotkey_text: "Ctrl+E".into(),
+            right_ctrl: true,
             hide_on_blur: true,
             theme: "system".into(),
             accent: "blue".into(),
@@ -273,6 +276,7 @@ mod tests {
         assert_eq!(c.game_on, vec!["a off"]);
         assert_eq!(c.actions.len(), 5);
         assert!(c.hide_on_blur && c.calculator);
-        assert_eq!(c.hotkey_text, "Ctrl+Shift+Space");
+        assert_eq!(c.hotkey_text, "Ctrl+E");
+        assert!(c.right_ctrl);
     }
 }
