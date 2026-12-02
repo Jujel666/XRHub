@@ -75,6 +75,18 @@ pub fn register() -> Result<(), String> {
     if ok { Ok(()) } else { Err("Не вдалося записати меню в реєстр".into()) }
 }
 
+/// Як установщик поставив меню: "win11" (пакет MSIX), "classic", "none" або "" (не через установщик).
+pub fn installer_mode() -> String {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut buf = [0u16; 32];
+    let mut size = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, wide(r"Software\Hub").as_ptr(), wide("ShellMenu").as_ptr(), RRF_RT_REG_SZ,
+                     std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) == 0
+    };
+    if ok { String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]) } else { String::new() }
+}
+
 pub fn unregister() {
     for (root, _, _) in ROOTS {
         delete_tree(root);

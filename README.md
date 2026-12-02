@@ -17,7 +17,12 @@
 Запусти `dist\hub-setup-<версія>.exe`. Права адміністратора не потрібні; програма ставиться в
 `%LOCALAPPDATA%\Programs\Hub`, налаштування лежать у `%APPDATA%\Hub\hub.json`.
 
-> У Windows 11 класичні пункти контекстного меню показуються в «Показати більше параметрів» (або Shift+F10).
+Під час встановлення у Windows 11 можна вибрати:
+
+- **Повне меню Windows 11**: «Хаб» з'являється одразу в короткому меню. Для цього ставиться пакет
+  `hub-shell.msix` (DLL `hub_shell.dll`, крейт `shell-ext`), підписаний самопідписаним сертифікатом, і цей сертифікат
+  додається в «Довірені особи» (запит UAC; умови в `installer/LICENSE-SETUP.txt`, п. 6).
+- **Без меню Windows 11**: класичні пункти в «Показати більше параметрів» (Shift+F10), система не змінюється.
 
 ## Розробка
 
@@ -44,6 +49,13 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1   # зібрати 
 3. `installer\build.ps1` → `dist\hub-setup-<версія>.exe` (перелік сторонніх ліцензій оновлюється сам).
 4. `git commit`, `git tag v<версія>`.
 
+### Сертифікат підпису
+
+`installeruild.ps1` при першому запуску створює самопідписаний сертифікат у `%USERPROFILE%\.hub-signing`
+(`hub-signing.pfx` + пароль, зашифрований DPAPI). **Не видаляй і не коміть цю теку**: з нею нові версії
+підписуються тим самим сертифікатом, і користувачам не треба довіряти новому. Інший ПК розробника: скопіюй
+`.pfx` і задай пароль заново (або вкажи `HUB_SIGN_DIR`).
+
 ### Структура
 
 | Файл | Що всередині |
@@ -59,6 +71,8 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1   # зібрати 
 | `src/sysmon.rs` | стан ПК (фоновий потік) |
 | `src/gamma.rs` | гама/контраст дисплея |
 | `src/apps.rs`, `src/calc.rs`, `src/clip.rs`, `src/icon.rs` | індекс програм, калькулятор, буфер обміну, піктограма |
+| `shell-ext/` | DLL розширення Провідника Windows 11 (IExplorerCommand); пункти = `ctxmenu::VERBS` |
+| `installer/msix/AppxManifest.xml` | маніфест «розрідженого» пакета MSIX для меню Windows 11 |
 | `build.rs` | піктограма й відомості про версію в exe |
 | `installer/` | установщик (`hub.iss`, `build.ps1`, умови `LICENSE-SETUP.txt`) |
 | `tools/third_party.py` | генератор `THIRD-PARTY-NOTICES.txt` |

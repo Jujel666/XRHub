@@ -58,6 +58,7 @@ pub struct State {
     hk_error: Option<String>,
     confirm_reset: bool,
     shell_menu: bool,
+    shell_win11: bool,
     game_on: String,
     game_off: String,
     look: String,
@@ -87,6 +88,7 @@ impl State {
             hk_error,
             confirm_reset: false,
             shell_menu: false,
+            shell_win11: false,
             game_on: String::new(),
             game_off: String::new(),
             size: egui::vec2(crate::SW, crate::SH),
@@ -112,6 +114,7 @@ impl State {
         self.game_off = self.draft.game_off.join("\n");
         self.confirm_reset = false;
         self.shell_menu = crate::ctxmenu::is_registered();
+        self.shell_win11 = crate::ctxmenu::installer_mode() == "win11";
         self.reload_json();
         self.refresh_models();
     }
@@ -471,6 +474,10 @@ fn launcher(hub: &mut Hub, ui: &mut Ui) {
         divider(ui);
         row(ui, "Меню «Хаб» у Провіднику", "Правий клік по файлу, папці чи робочому столу: запитати ШІ, доручити агенту… \
 (у Windows 11 — у «Показати більше параметрів»)", |ui| {
+            if s.shell_win11 {
+                ui.label(RichText::new("Windows 11 — встановлено установщиком").size(12.5).color(p().green));
+                return;
+            }
             let mut on = s.shell_menu;
             if w::toggle(ui, &mut on).clicked() {
                 if on {

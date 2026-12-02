@@ -1649,6 +1649,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub_shell"
+version = "0.2.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

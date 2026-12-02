@@ -1463,6 +1463,13 @@ fn single_instance() -> bool {
 fn main() -> eframe::Result {
     // службовий режим для збірки: hub.exe --export-icon assets\hub.ico
     let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--export-png") {
+        // логотипи пакета MSIX: hub.exe --export-png <файл.png> <розмір>
+        if let (Some(p), Some(n)) = (args.get(i + 1), args.get(i + 2).and_then(|n| n.parse::<u32>().ok())) {
+            let _ = std::fs::write(p, icon::png(n, icon::BLUE));
+        }
+        return Ok(());
+    }
     if let Some(i) = args.iter().position(|a| a == "--export-icon") {
         if let Some(p) = args.get(i + 1) {
             let _ = std::fs::write(p, icon::ico(&[16, 20, 24, 32, 40, 48, 64, 128, 256], icon::BLUE));

@@ -29,19 +29,21 @@ pub fn draw(n: u32, accent: [u8; 3]) -> Vec<u8> {
     px
 }
 
+pub fn png(n: u32, accent: [u8; 3]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut out, n, n);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        let mut w = e.write_header().expect("png");
+        w.write_image_data(&draw(n, accent)).expect("png");
+    }
+    out
+}
+
 /// Файл .ico з кількома розмірами (PNG усередині) — для exe, ярликів та інсталятора.
 pub fn ico(sizes: &[u32], accent: [u8; 3]) -> Vec<u8> {
-    let pngs: Vec<Vec<u8>> = sizes.iter().map(|&n| {
-        let mut out = Vec::new();
-        {
-            let mut e = png::Encoder::new(&mut out, n, n);
-            e.set_color(png::ColorType::Rgba);
-            e.set_depth(png::BitDepth::Eight);
-            let mut w = e.write_header().expect("png");
-            w.write_image_data(&draw(n, accent)).expect("png");
-        }
-        out
-    }).collect();
+    let pngs: Vec<Vec<u8>> = sizes.iter().map(|&n| png(n, accent)).collect();
     let mut f = Vec::new();
     f.extend_from_slice(&[0, 0, 1, 0]);
     f.extend_from_slice(&(sizes.len() as u16).to_le_bytes());

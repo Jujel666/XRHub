@@ -11,3 +11,5 @@
 # Локальні налаштування портативного режиму
 hub.json
 *.tmp
+/installer/msix-stage
+/installer/hub-shell.msix
