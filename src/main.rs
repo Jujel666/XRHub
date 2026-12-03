@@ -66,6 +66,8 @@ static IDS: [AtomicU32; rctrl::N] = [const { AtomicU32::new(0) }; rctrl::N];
 static RADIO_ERR: Mutex<Option<String>> = Mutex::new(None);
 /// ігровий режим (глобально: його перемикає і вікно, і Telegram-бот через remote.rs)
 static GAME: AtomicBool = AtomicBool::new(false);
+/// тимчасово (до перезапуску хабу) гарячі клавіші працюють і з лівим Ctrl — перемикач у меню трею
+pub static LEFT_CTRL_TMP: AtomicBool = AtomicBool::new(false);
 /// стан змінено ззовні — оновити трей / чернетку налаштувань у наступному кадрі
 static GAME_DIRTY: AtomicBool = AtomicBool::new(false);
 static CFG_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -242,7 +244,8 @@ struct Hub {
     tray: TrayIcon,
     menu_open: MenuItem,
     menu_game: CheckMenuItem,
-    ids: [MenuId; 4], // відкрити, ігровий режим, налаштування, вийти
+    ids: [MenuId; 5], // відкрити, ігровий режим, налаштування, вийти, лівий Ctrl
+    menu_left: CheckMenuItem,
     hk: Hotkeys,
     /// показати/сховати кнопку на панелі задач — у наступному кадрі, коли вікно вже видиме
     pending_taskbar: Option<bool>,
@@ -916,6 +919,22 @@ impl Hub {
             } else if id == self.ids[3] {
                 self.set.flush();
                 std::process::exit(0);
+            } else if id == self.ids[4] {
+                let left = !LEFT_CTRL_TMP.load(Ordering::Relaxed);
+                LEFT_CTRL_TMP.store(left, Ordering::Relaxed);
+                let cfg = config::get();
+                let keys = cfg.hotkeys();
+                let msg = match self.apply_hotkeys(&keys, cfg.right_ctrl && !left) {
+                    Ok(()) if left => "Гарячі клавіші працюють і з лівим Ctrl (до перезапуску хабу)".to_string(),
+                    Ok(()) => "Гарячі клавіші — знову лише правий Ctrl".to_string(),
+                    Err(e) => {
+                        LEFT_CTRL_TMP.store(!left, Ordering::Relaxed);
+                        format!("Не вдалося: {e}")
+                    }
+                };
+                self.menu_left.set_checked(LEFT_CTRL_TMP.load(Ordering::Relaxed));
+                self.note(msg.clone());
+                let _ = self.tray.set_tooltip(Some(format!("Хаб · {msg}")));
             }
         }
     }
@@ -2462,9 +2481,11 @@ fn main() -> eframe::Result {
         let open = MenuItem::new(format!("Відкрити ({})", shown_hotkey(&launch.1)), true, None);
         let game = CheckMenuItem::new("Ігровий режим", true, false, None);
         let settings_item = MenuItem::new("Налаштування…", true, None);
+        let left_item = CheckMenuItem::new("Лівий Ctrl теж (до перезапуску)", config::get().right_ctrl, false, None);
         let quit = MenuItem::new("Вийти", true, None);
         let menu = Menu::new();
-        menu.append_items(&[&open, &game, &PredefinedMenuItem::separator(), &settings_item, &PredefinedMenuItem::separator(), &quit])?;
+        menu.append_items(&[&open, &game, &left_item, &PredefinedMenuItem::separator(), &settings_item,
+                            &PredefinedMenuItem::separator(), &quit])?;
         let tray = TrayIconBuilder::new()
             .with_tooltip(format!("Хаб — {} / {}", shown_hotkey(&launch.1), shown_hotkey(&text.1)))
             .with_icon(tray_icon::Icon::from_rgba(icon::draw(32, icon::BLUE), 32, 32)?)
@@ -2520,7 +2541,8 @@ fn main() -> eframe::Result {
         }
 
         Ok(Box::new(Hub {
-            ids: [open.id().clone(), game.id().clone(), settings_item.id().clone(), quit.id().clone()],
+            ids: [open.id().clone(), game.id().clone(), settings_item.id().clone(), quit.id().clone(), left_item.id().clone()],
+            menu_left: left_item,
             menu_open: open,
             menu_game: game,
             tray,

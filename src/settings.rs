@@ -278,7 +278,8 @@ fn resize_handles(ui: &mut Ui, r: Rect) {
 /// Застосування змін: вигляд і гарячі клавіші — одразу, запис у файл — з невеликою затримкою.
 fn persist(hub: &mut Hub, ctx: &egui::Context) {
     let keys = hub.set.draft.hotkeys();
-    let rc = hub.set.draft.right_ctrl;
+    // тимчасовий «лівий Ctrl теж» з трею не скасовуємо, поки хаб не перезапущено
+    let rc = hub.set.draft.right_ctrl && !crate::LEFT_CTRL_TMP.load(std::sync::atomic::Ordering::Relaxed);
     if (0..keys.len()).any(|i| keys[i] != hub.hk.keys[i].1) || rc != hub.hk.rctrl {
         match hub.apply_hotkeys(&keys, rc) {
             Ok(()) => hub.set.hk_error = None,
