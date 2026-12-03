@@ -65,6 +65,10 @@ pub struct Config {
     pub mouse_battery: bool,
     /// адреса локального шлюзу зарядної станції Marstek (напр. http://127.0.0.1:8080); порожньо — не показувати
     pub station_url: String,
+    /// команда, якою хаб запускає шлюз станції, якщо той не відповідає (порожньо — не запускати)
+    pub station_start: String,
+    /// запускати програму мишки AJ159 (з її автозапуску), якщо вона не працює
+    pub mouse_autostart: bool,
     // ШІ
     pub lm_base_url: String,
     pub lm_model: String,
@@ -141,6 +145,8 @@ impl Default for Config {
             quick_audio: true,
             mouse_battery: true,
             station_url: String::new(),
+            station_start: String::new(),
+            mouse_autostart: true,
             lm_base_url: "http://127.0.0.1:1234".into(),
             lm_model: "auto".into(),
             lm_fallback_model: String::new(),

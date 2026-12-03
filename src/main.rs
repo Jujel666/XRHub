@@ -17,6 +17,7 @@ mod gamma;
 mod icon;
 mod llm;
 mod modules;
+mod battery;
 mod game;
 mod rctrl;
 mod remote;
@@ -1796,11 +1797,13 @@ impl Hub {
     /// Заряд зарядної станції (шлюз marstek-local). Клік відкриває її веб-панель.
     fn station_chip(&self, ui: &mut egui::Ui) {
         let pal = p();
-        let st = self.status.lock().unwrap().station.clone();
+        let b = battery::get();
+        let age = b.station.as_ref().map(|(_, t)| t.elapsed());
+        let st = b.station.clone().filter(|(_, t)| t.elapsed() < battery::KEEP).map(|(s, _)| s);
         let dur = |s: u64| if s >= 3600 { format!("{} год {:02} хв", s / 3600, s % 3600 / 60) } else { format!("{} хв", s / 60) };
         let (text, color, level, tip) = match &st {
-            None => ("—".to_string(), pal.text3, None,
-                     format!("Шлюз станції ({}) не відповідає — мабуть, не запущений", config::get().station_url)),
+            None => ("—".to_string(), pal.text3, None, b.station_note.clone().unwrap_or_else(||
+                     format!("Шлюз станції ({}) не відповідає — мабуть, не запущений", config::get().station_url))),
             Some(s) if !s.online => ("—".to_string(), pal.text3, s.pct, "Станція не на зв'язку зі шлюзом".to_string()),
             Some(s) => {
                 let pct = s.pct.unwrap_or(0.0);
@@ -1835,6 +1838,7 @@ impl Hub {
                 (format!("{:.0}%{mark}", pct), color, s.pct, tip)
             }
         };
+        let (color, tip) = stale(age, color, tip, &pal);
         ui.add_space(6.0);
         let resp = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1851,10 +1855,13 @@ impl Hub {
     /// Заряд мишки з програми AJ159 — те саме значення, що в її треї. Клік відкриває програму.
     fn mouse_chip(&self, ui: &mut egui::Ui) {
         let pal = p();
-        let (m, old_app) = {
+        let b = battery::get();
+        let age = b.mouse.as_ref().map(|(_, t)| t.elapsed());
+        let m = b.mouse.clone().filter(|(_, t)| t.elapsed() < battery::KEEP).map(|(m, _)| m);
+        let old_app = {
             let s = self.status.lock().unwrap();
             // стара .NET-версія AJ159Control заряд хабу не передає
-            (s.mouse.clone(), s.running.contains("aj159control.exe") && !s.running.contains("aj159-control.exe"))
+            s.running.contains("aj159control.exe") && !s.running.contains("aj159-control.exe")
         };
         let (text, color, tip) = match &m {
             Some(m) if m.online => {
@@ -1867,8 +1874,10 @@ impl Hub {
             Some(_) => ("—".into(), pal.text3, "Мишка не підключена".into()),
             None if old_app => ("—".into(), pal.text3,
                 "Запущена стара версія AJ159Control — вона не передає заряд хабу.\nЗакрий її й запусти aj159-control.exe".into()),
-            None => ("—".into(), pal.text3, "Програма мишки (aj159-control) не запущена або давно не оновлювала заряд".into()),
+            None => ("—".into(), pal.text3, b.mouse_note.clone()
+                .unwrap_or_else(|| "Програма мишки (aj159-control) не запущена або давно не оновлювала заряд".into())),
         };
+        let (color, tip) = stale(age, color, tip, &pal);
         ui.add_space(6.0);
         let resp = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -2077,6 +2086,15 @@ impl Hub {
 }
 
 // ---------------------------------------------------------------------- дрібні елементи
+/// Давнє значення заряду (понад хвилину без оновлень) — сірим і з часом останнього оновлення.
+fn stale(age: Option<Duration>, color: Color32, tip: String, pal: &theme::Palette) -> (Color32, String) {
+    match age {
+        Some(a) if a >= battery::FRESH && a < battery::KEEP =>
+            (pal.text3, format!("{tip}\nОстаннє оновлення {} хв тому — джерело зараз не відповідає", a.as_secs() / 60)),
+        _ => (color, tip),
+    }
+}
+
 fn hsep(ui: &mut egui::Ui) {
     let r = ui.available_rect_before_wrap();
     ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, p().sep));
@@ -2471,6 +2489,7 @@ fn main() -> eframe::Result {
         sysmon::spawn(status.clone(), monitor_on.clone(), wake);
         remote::spawn();
         audio::spawn_router();
+        battery::spawn(wake);
         game::spawn_watcher(|on| set_game_ex(on, true));
 
         // для перевірки без гарячих клавіш: hub.exe --show [запит] | --text "текст" | --settings [сторінка]

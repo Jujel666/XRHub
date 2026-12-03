@@ -80,8 +80,8 @@ pub fn spawn(out: Arc<Mutex<Status>>, active: Arc<AtomicBool>, repaint: impl Fn(
                         .unwrap_or_else(|| "?".into())
                 });
                 // мережа й COM — поза блокуванням стану (інакше вікно чекає до 1,5 с на відповідь станції)
-                (Some((crate::llm::loaded_model(&cfg), crate::shell::radios(), crate::shell::mouse(),
-                       crate::shell::station(&cfg.station_url), crate::audio::state())), agent, Some((voice, running)))
+                (Some((crate::llm::loaded_model(&cfg), crate::shell::radios(), crate::battery::mouse_now(),
+                       crate::battery::station_now(), crate::audio::state())), agent, Some((voice, running)))
             } else {
                 (None, None, None)
             };
@@ -148,8 +148,8 @@ pub fn snapshot() -> Status {
             .unwrap_or_else(|| "?".into())
     });
     s.radios = crate::shell::radios();
-    s.mouse = crate::shell::mouse();
-    s.station = crate::shell::station(&cfg.station_url);
+    s.mouse = crate::battery::mouse_now();
+    s.station = crate::battery::station_now();
     s.audio = crate::audio::state();
     std::thread::sleep(Duration::from_millis(300));
     s.cpu = cpu.sample();
