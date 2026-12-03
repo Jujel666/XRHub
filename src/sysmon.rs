@@ -39,12 +39,19 @@ pub fn spawn(out: Arc<Mutex<Status>>, active: Arc<AtomicBool>, repaint: impl Fn(
         let Ok(mut sys) = System::new() else { return };
         let nvml = nvml_wrapper::Nvml::init().ok();
         let mut tick = 0u32;
+        let mut was_active = false;
         let mut cpu = CpuMeter::default();
         cpu.sample();
         loop {
             if !active.load(Ordering::Relaxed) {
+                was_active = false;
                 std::thread::sleep(Duration::from_millis(300));
                 continue;
+            }
+            // вікно щойно відкрили — повільні перевірки (мишка, станція, звук) одразу, а не через ~3 с
+            if !was_active {
+                tick = 0;
+                was_active = true;
             }
             sys.refresh_memory();
             let gpu = nvml.as_ref().and_then(|n| {
@@ -72,7 +79,9 @@ pub fn spawn(out: Arc<Mutex<Status>>, active: Arc<AtomicBool>, repaint: impl Fn(
                         .and_then(|v| v["mode"].as_str().map(str::to_uppercase))
                         .unwrap_or_else(|| "?".into())
                 });
-                (Some(crate::llm::loaded_model(&cfg)), agent, Some((voice, running)))
+                // мережа й COM — поза блокуванням стану (інакше вікно чекає до 1,5 с на відповідь станції)
+                (Some((crate::llm::loaded_model(&cfg), crate::shell::radios(), crate::shell::mouse(),
+                       crate::shell::station(&cfg.station_url), crate::audio::state())), agent, Some((voice, running)))
             } else {
                 (None, None, None)
             };
@@ -82,7 +91,7 @@ pub fn spawn(out: Arc<Mutex<Status>>, active: Arc<AtomicBool>, repaint: impl Fn(
                 s.ram_used_gb = sys.used_memory() as f32 / 1e9;
                 s.ram_total_gb = sys.total_memory() as f32 / 1e9;
                 s.gpu = gpu;
-                if let Some(l) = llm {
+                if let Some((l, radios, mouse, station, audio)) = llm {
                     s.llm = l;
                     s.llm_checked = true;
                     s.agent_mode = agent;
@@ -91,10 +100,10 @@ pub fn spawn(out: Arc<Mutex<Status>>, active: Arc<AtomicBool>, repaint: impl Fn(
                         s.tray = crate::shell::tray_apps(&r);
                         s.running = r;
                     }
-                    s.radios = crate::shell::radios();
-                    s.mouse = crate::shell::mouse();
-                    s.station = crate::shell::station(&cfg.station_url);
-                    s.audio = crate::audio::state();
+                    s.radios = radios;
+                    s.mouse = mouse;
+                    s.station = station;
+                    s.audio = audio;
                 }
             }
             repaint();
