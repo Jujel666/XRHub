@@ -13,6 +13,8 @@ final class HubModel: ObservableObject {
 
     private let tg = Telegram()
     private let marstek = MarstekClient()
+    let phone = Phone()
+    private var shortcutChat: Int64?
     private var started = false
     private var outageTask: Task<Void, Never>?
 
@@ -209,12 +211,75 @@ final class HubModel: ObservableObject {
     }
 
     func handleURL(_ url: URL) {
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let result = items.first { $0.name == "result" }?.value
         switch url.host {
         case "wake-ok": add("«Команди»: magic packet надіслано")
         case "wake-fail": add("«Команди»: помилка, перевір назву команди")
+        case "sc-ok", "sc-fail", "sc-cancel":
+            let chat = shortcutChat
+            shortcutChat = nil
+            let text: String
+            switch url.host {
+            case "sc-ok":
+                let r = (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                text = r.isEmpty ? "✅ Команду виконано." : "✅ Результат:\n\(r.prefix(3500))"
+            case "sc-cancel": text = "⏹ Команду скасовано."
+            default: text = "❌ Команда завершилась з помилкою\(items.first { $0.name == "errorMessage" }?.value.map { ": \($0)" } ?? ".")"
+            }
+            add(text.components(separatedBy: "\n").first ?? text)
+            if let chat { Task { await tg.send(token: Cfg.token, chat: chat, text: text) } }
         default: break
         }
     }
+
+    /// Запускає будь-яку швидку команду на XR. Текст передається їй як вхідні дані, результат повертається в чат.
+    func runShortcut(_ name: String, input: String?, chat: Int64) {
+        var c = URLComponents(string: "shortcuts://x-callback-url/run-shortcut")!
+        var q = [
+            URLQueryItem(name: "name", value: name),
+            URLQueryItem(name: "x-success", value: "xrhub://sc-ok"),
+            URLQueryItem(name: "x-error", value: "xrhub://sc-fail"),
+            URLQueryItem(name: "x-cancel", value: "xrhub://sc-cancel"),
+        ]
+        if let input, !input.isEmpty {
+            q.append(URLQueryItem(name: "input", value: "text"))
+            q.append(URLQueryItem(name: "text", value: input))
+        }
+        c.queryItems = q
+        guard let url = c.url else { return }
+        shortcutChat = chat
+        UIApplication.shared.open(url) { [weak self] ok in
+            Task { @MainActor in
+                guard let self else { return }
+                self.add(ok ? "Запущено команду «\(name)»" : "Не вдалося відкрити «Команди»")
+                if !ok { await self.tg.send(token: Cfg.token, chat: chat, text: "❌ Не вдалося відкрити «Команди».") }
+            }
+        }
+    }
+
+    func sendPhoto(front: Bool, chat: Int64) async {
+        do {
+            let jpeg = try await phone.photo(front: front)
+            let ok = await tg.sendPhoto(token: Cfg.token, chat: chat, jpeg: jpeg,
+                                        caption: "\(front ? "🤳 Фронтальна" : "📷 Основна") камера · \(fmtTime(Date()))")
+            add(ok ? "Фото надіслано" : "Фото не вдалося надіслати")
+        } catch {
+            add("Фото: \(error.localizedDescription)")
+            await tg.send(token: Cfg.token, chat: chat, text: "❌ Фото: \(error.localizedDescription)")
+        }
+    }
+
+    static let phoneHelp = """
+    <b>Керування XR</b>
+    📷 Фото — основна камера, /selfie — фронтальна
+    /say текст — XR промовить текст уголос
+    /torch — увімкнути або вимкнути ліхтарик
+    /ring — знайти телефон (вібрація + голос)
+    /run Назва — запустити швидку команду на XR
+    /run Назва | текст — передати їй текст
+    <b>ПК</b>: ⚡ Розбудити, ⏻ Вимкнути, 😴 Сон, /restart, ↩️ Скасувати
+    """
 
     // MARK: - Станція
 
@@ -333,7 +398,39 @@ final class HubModel: ObservableObject {
         }
         guard chat == Cfg.owner else { return }
 
+        // команди з аргументом
+        if text.hasPrefix("/say ") {
+            let what = String(text.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            phone.say(what)
+            add("Промовляю: \(what.prefix(40))")
+            await tg.send(token: token, chat: chat, text: "🗣 Промовляю.")
+            return
+        }
+        if text.hasPrefix("/run ") {
+            let rest = String(text.dropFirst(5))
+            let parts = rest.split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard let name = parts.first, !name.isEmpty else { return }
+            runShortcut(name, input: parts.count > 1 ? parts[1] : nil, chat: chat)
+            return
+        }
+
         switch text {
+        case Btn.photo, "/photo":
+            Task { await self.sendPhoto(front: false, chat: chat) }
+        case "/selfie":
+            Task { await self.sendPhoto(front: true, chat: chat) }
+        case Btn.phone, "/phone", "/help":
+            await tg.send(token: token, chat: chat, text: phone.infoText + "\n\n" + HubModel.phoneHelp)
+        case "/torch":
+            do {
+                try phone.torch(!phone.torchIsOn)
+                await tg.send(token: token, chat: chat, text: phone.torchIsOn ? "🔦 Ліхтарик увімкнено." : "🔦 Ліхтарик вимкнено.")
+            } catch {
+                await tg.send(token: token, chat: chat, text: "❌ \(error.localizedDescription)")
+            }
+        case "/ring":
+            phone.ring()
+            await tg.send(token: token, chat: chat, text: "🔔 Дзвоню.")
         case "/start", "/menu":
             await tg.send(token: token, chat: chat, text: "🏠 XR Hub на зв'язку.")
         case Btn.wake, "/wake":
@@ -369,7 +466,7 @@ final class HubModel: ObservableObject {
         case Btn.power, "/power":
             await tg.send(token: token, chat: chat, text: "💡 Світло: \(outageText)")
         default:
-            await tg.send(token: token, chat: chat, text: "Не знаю такої команди. Користуйся кнопками.")
+            await tg.send(token: token, chat: chat, text: "Не знаю такої команди.\n\n" + HubModel.phoneHelp)
         }
     }
 }

@@ -2,7 +2,7 @@ name: Build IPA
 
 on:
   push:
-    branches: [main]
+    branches: [main, xr-hub-backup]
   workflow_dispatch:
 
 jobs:
