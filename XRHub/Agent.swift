@@ -37,6 +37,10 @@ enum Agent {
     static func power(_ action: String) async throws {
         guard !Cfg.agentToken.isEmpty else { throw HubError.bad("агент на ПК не прив'язаний") }
         let (code, obj) = try await request("/power", method: "POST", body: ["action": action])
+        if code == 401 {
+            Cfg.agentToken = ""
+            throw HubError.bad("агент на ПК не впізнав токен; перезапусти агента, і XR прив'яжеться знову")
+        }
         guard code == 200 else { throw HubError.bad(obj["error"] as? String ?? "HTTP \(code)") }
     }
 }

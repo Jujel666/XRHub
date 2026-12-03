@@ -115,7 +115,8 @@ final class HubModel: ObservableObject {
         if let paired = await Agent.ping() {
             online = true
             agentSeen = true
-            if Cfg.agentToken.isEmpty && !paired {
+            // агент без прив'язки (новий або перевстановлений) — старий токен вже недійсний, прив'язуємось заново
+            if !paired {
                 if await Agent.pair() { add("Агент на ПК прив'язано") }
             }
         } else {
