@@ -15,9 +15,10 @@ pub struct Combo {
     win: bool,
 }
 
-/// [0] — відкрити хаб, [1] — дії з текстом
-static COMBOS: Mutex<[Option<Combo>; 2]> = Mutex::new([None, None]);
-static HELD: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// [0] — відкрити хаб, [1] — дії з текстом, [2] — буфер обміну, [3] — скріншот
+pub const N: usize = 4;
+static COMBOS: Mutex<[Option<Combo>; N]> = Mutex::new([None; N]);
+static HELD: [AtomicBool; N] = [const { AtomicBool::new(false) }; N];
 static FIRE: OnceLock<fn(usize)> = OnceLock::new();
 
 /// «Ctrl+Space», «Ctrl+Shift+E»… → комбінація для хука; None — немає Ctrl або невідома клавіша.
@@ -59,8 +60,8 @@ fn vk(name: &str) -> Option<u32> {
 }
 
 /// Встановити комбінації (None — дія не через хук).
-pub fn set(launch: Option<Combo>, text: Option<Combo>) {
-    *COMBOS.lock().unwrap() = [launch, text];
+pub fn set(combos: [Option<Combo>; N]) {
+    *COMBOS.lock().unwrap() = combos;
 }
 
 /// Запустити хук у власному потоці (один раз). `fire(0|1)` викликається в окремому потоці.

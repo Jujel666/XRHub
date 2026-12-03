@@ -1645,6 +1645,7 @@ dependencies = [
  "tray-icon",
  "ureq",
  "windows",
+ "windows-core",
  "windows-sys 0.59.0",
 ]
 

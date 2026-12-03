@@ -39,6 +39,7 @@ pub fn foreground() -> isize {
 pub fn copy_selection() -> (Option<String>, isize) {
     let hwnd = foreground();
     wait_modifiers_released();
+    crate::cliphist::pause(Duration::from_millis(1500));
     let Ok(mut cb) = arboard::Clipboard::new() else { return (None, hwnd) };
     let old = cb.get_text().ok();
     let _ = cb.clear();
@@ -64,6 +65,7 @@ pub fn copy_selection() -> (Option<String>, isize) {
 pub fn paste_into(hwnd: isize, text: &str) {
     let text = text.to_string();
     std::thread::spawn(move || {
+        crate::cliphist::pause(Duration::from_millis(1500));
         let Ok(mut cb) = arboard::Clipboard::new() else { return };
         let old = cb.get_text().ok();
         if cb.set_text(text).is_err() {
@@ -76,6 +78,16 @@ pub fn paste_into(hwnd: isize, text: &str) {
         if let Some(o) = old {
             let _ = cb.set_text(o);
         }
+    });
+}
+
+/// Повернутись у вікно й натиснути Ctrl+V (вміст буфера вже підготовлено).
+pub fn paste_to(hwnd: isize) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        unsafe { SetForegroundWindow(hwnd as HWND) };
+        std::thread::sleep(Duration::from_millis(150));
+        ctrl(VK_V);
     });
 }
 

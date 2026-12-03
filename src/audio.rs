@@ -1,0 +1,193 @@
+//! Звук і медіа: гучність і пристрій виводу за замовчуванням (Core Audio), керування відтворенням
+//! (системні медіаклавіші) і назва того, що зараз грає (Windows Media Control).
+
+#![allow(non_snake_case)]
+
+use windows::core::{interface, IUnknown, IUnknown_Vtbl, GUID, HRESULT, PCWSTR};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Audio {
+    /// 0.0–1.0
+    pub volume: f32,
+    pub muted: bool,
+    pub default_id: String,
+    pub devices: Vec<Device>,
+    pub now: Option<NowPlaying>,
+}
+
+fn com() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+fn enumerator() -> Option<IMMDeviceEnumerator> {
+    com();
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() }
+}
+
+fn endpoint_volume() -> Option<IAudioEndpointVolume> {
+    unsafe {
+        let dev = enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
+    }
+}
+
+fn device_id(d: &IMMDevice) -> Option<String> {
+    unsafe {
+        let p = d.GetId().ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    }
+}
+
+fn device_name(d: &IMMDevice) -> Option<String> {
+    unsafe {
+        let store = d.OpenPropertyStore(STGM_READ).ok()?;
+        let v = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+        let p = PropVariantToStringAlloc(&v).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s
+    }
+}
+
+/// Поточний стан звуку. None — немає пристроїв виводу.
+pub fn state() -> Option<Audio> {
+    let en = enumerator()?;
+    let mut a = Audio::default();
+    unsafe {
+        if let Ok(d) = en.GetDefaultAudioEndpoint(eRender, eConsole) {
+            a.default_id = device_id(&d).unwrap_or_default();
+            if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                a.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
+                a.muted = v.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            }
+        }
+        let col = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+        for i in 0..col.GetCount().unwrap_or(0) {
+            let Ok(d) = col.Item(i) else { continue };
+            if let (Some(id), Some(name)) = (device_id(&d), device_name(&d)) {
+                a.devices.push(Device { id, name });
+            }
+        }
+    }
+    a.now = now_playing();
+    Some(a)
+}
+
+pub fn set_volume(v: f32) {
+    std::thread::spawn(move || unsafe {
+        if let Some(e) = endpoint_volume() {
+            let _ = e.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null());
+            if v > 0.0 {
+                let _ = e.SetMute(false, std::ptr::null());
+            }
+        }
+    });
+}
+
+pub fn set_mute(m: bool) {
+    std::thread::spawn(move || unsafe {
+        if let Some(e) = endpoint_volume() {
+            let _ = e.SetMute(m, std::ptr::null());
+        }
+    });
+}
+
+// Недокументований, але стабільний з Windows 7 інтерфейс, через який системні «Параметри» міняють
+// пристрій за замовчуванням. Потрібен лише метод SetDefaultEndpoint; решта — заглушки за порядком vtable.
+#[interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: IUnknown {
+    fn GetMixFormat(&self, a: PCWSTR, b: *mut *mut u8) -> HRESULT;
+    fn GetDeviceFormat(&self, a: PCWSTR, b: i32, c: *mut *mut u8) -> HRESULT;
+    fn ResetDeviceFormat(&self, a: PCWSTR) -> HRESULT;
+    fn SetDeviceFormat(&self, a: PCWSTR, b: *mut u8, c: *mut u8) -> HRESULT;
+    fn GetProcessingPeriod(&self, a: PCWSTR, b: i32, c: *mut i64, d: *mut i64) -> HRESULT;
+    fn SetProcessingPeriod(&self, a: PCWSTR, b: *mut i64) -> HRESULT;
+    fn GetShareMode(&self, a: PCWSTR, b: *mut u8) -> HRESULT;
+    fn SetShareMode(&self, a: PCWSTR, b: *mut u8) -> HRESULT;
+    fn GetPropertyValue(&self, a: PCWSTR, b: *const u8, c: *mut u8) -> HRESULT;
+    fn SetPropertyValue(&self, a: PCWSTR, b: *const u8, c: *mut u8) -> HRESULT;
+    fn SetDefaultEndpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
+}
+
+const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+/// Зробити пристрій виводом за замовчуванням (для всіх ролей). Результат — у `done`.
+pub fn set_default(id: String, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+    std::thread::spawn(move || unsafe {
+        com();
+        let r = (|| -> Result<(), String> {
+            let pc: IPolicyConfig = CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL)
+                .map_err(|e| format!("Не вдалося змінити пристрій: {e}"))?;
+            let w: Vec<u16> = id.encode_utf16().chain([0]).collect();
+            for role in [eConsole, eMultimedia, eCommunications] {
+                pc.SetDefaultEndpoint(PCWSTR(w.as_ptr()), role).ok().map_err(|e| format!("Не вдалося змінити пристрій: {e}"))?;
+            }
+            Ok(())
+        })();
+        done(r);
+    });
+}
+
+#[derive(Clone, Copy)]
+pub enum Media {
+    PlayPause,
+    Next,
+    Prev,
+}
+
+/// Керування відтворенням: як медіаклавіші клавіатури (працює з будь-яким плеєром і браузером).
+pub fn media(m: Media) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let vk = match m {
+        Media::PlayPause => VK_MEDIA_PLAY_PAUSE,
+        Media::Next => VK_MEDIA_NEXT_TRACK,
+        Media::Prev => VK_MEDIA_PREV_TRACK,
+    };
+    let key = |up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() },
+        },
+    };
+    unsafe {
+        SendInput(&[key(false), key(true)], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Що зараз грає (будь-яка програма, що повідомляє Windows про відтворення).
+fn now_playing() -> Option<NowPlaying> {
+    use windows::Media::Control::*;
+    let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.join().ok()?;
+    let s = mgr.GetCurrentSession().ok()?;
+    let props = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+    let title = props.Title().ok()?.to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let playing = s.GetPlaybackInfo().ok()
+        .and_then(|i| i.PlaybackStatus().ok())
+        .is_some_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    Some(NowPlaying { title, artist: props.Artist().map(|a| a.to_string()).unwrap_or_default(), playing })
+}

@@ -21,6 +21,7 @@ pub struct Status {
     pub radios: crate::shell::Radios,
     pub mouse: Option<crate::shell::Mouse>,
     pub station: Option<crate::shell::Station>,
+    pub audio: Option<crate::audio::Audio>,
 }
 
 #[derive(Clone)]
@@ -93,6 +94,7 @@ pub fn spawn(out: Arc<Mutex<Status>>, active: Arc<AtomicBool>, repaint: impl Fn(
                     s.radios = crate::shell::radios();
                     s.mouse = crate::shell::mouse();
                     s.station = crate::shell::station(&cfg.station_url);
+                    s.audio = crate::audio::state();
                 }
             }
             repaint();

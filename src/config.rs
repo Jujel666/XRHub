@@ -27,6 +27,13 @@ pub struct Config {
     pub hotkey_text: String,
     /// комбінації з Ctrl спрацьовують лише від правого Ctrl (лівий лишається програмам)
     pub right_ctrl: bool,
+    /// історія буфера обміну
+    pub hotkey_clip: String,
+    /// скріншот області → розпізнати текст → дії з ним
+    pub hotkey_shot: String,
+    /// зберігати історію буфера обміну (лише в пам'яті хабу)
+    pub clip_history: bool,
+    pub clip_max: usize,
     pub hide_on_blur: bool,
     // вигляд
     pub theme: String,  // system | light | dark
@@ -42,6 +49,8 @@ pub struct Config {
     pub tray_style: String,
     /// плитки Wi-Fi і Bluetooth
     pub quick_radios: bool,
+    /// рядок «Звук»: гучність, пристрій виводу, керування відтворенням
+    pub quick_audio: bool,
     /// заряд мишки (з програми AJ159) у нижньому рядку
     pub mouse_battery: bool,
     /// адреса локального шлюзу зарядної станції Marstek (напр. http://127.0.0.1:8080); порожньо — не показувати
@@ -75,6 +84,13 @@ impl Config {
     }
 }
 
+impl Config {
+    /// Гарячі клавіші за порядком: хаб, дії з текстом, буфер обміну, скріншот.
+    pub fn hotkeys(&self) -> [String; 4] {
+        [self.hotkey_launcher.clone(), self.hotkey_text.clone(), self.hotkey_clip.clone(), self.hotkey_shot.clone()]
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         let a = |name: &str, prompt: &str, paste: bool| Action { name: name.into(), prompt: prompt.into(), paste };
@@ -82,6 +98,10 @@ impl Default for Config {
             hotkey_launcher: "Ctrl+Space".into(),
             hotkey_text: "Ctrl+E".into(),
             right_ctrl: true,
+            hotkey_clip: "Ctrl+V".into(),
+            hotkey_shot: "Ctrl+S".into(),
+            clip_history: true,
+            clip_max: 50,
             hide_on_blur: true,
             theme: "system".into(),
             accent: "blue".into(),
@@ -93,6 +113,7 @@ impl Default for Config {
             ask_fallback: true,
             tray_style: "button".into(),
             quick_radios: true,
+            quick_audio: true,
             mouse_battery: true,
             station_url: String::new(),
             lm_base_url: "http://127.0.0.1:1234".into(),
@@ -270,7 +291,7 @@ mod tests {
     #[test]
     fn old_format_migrates() {
         let old = r#"{"hotkey_launcher":"Alt+Space","hotkey_note":"x","lm_model":"auto","lm_fallback_model":"qwen/qwen3.5-9b",
-            "agent_dir":"D:/ai_agent","game_on":["a off"],"game_off":["a auto"],"game_note":"n"}"#;
+            "agent_dir":"D:/AI_Projects/ai_agent","game_on":["a off"],"game_off":["a auto"],"game_note":"n"}"#;
         let c: Config = serde_json::from_str(old).unwrap();
         assert_eq!(c.lm_fallback_model, "qwen/qwen3.5-9b");
         assert_eq!(c.game_on, vec!["a off"]);

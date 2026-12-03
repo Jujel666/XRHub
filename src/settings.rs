@@ -268,16 +268,19 @@ fn resize_handles(ui: &mut Ui, r: Rect) {
 
 /// Застосування змін: вигляд і гарячі клавіші — одразу, запис у файл — з невеликою затримкою.
 fn persist(hub: &mut Hub, ctx: &egui::Context) {
-    let (l, t) = (hub.set.draft.hotkey_launcher.clone(), hub.set.draft.hotkey_text.clone());
+    let keys = hub.set.draft.hotkeys();
     let rc = hub.set.draft.right_ctrl;
-    if l != hub.hk.launch.1 || t != hub.hk.text.1 || rc != hub.hk.rctrl {
-        match hub.apply_hotkeys(&l, &t, rc) {
+    if (0..keys.len()).any(|i| keys[i] != hub.hk.keys[i].1) || rc != hub.hk.rctrl {
+        match hub.apply_hotkeys(&keys, rc) {
             Ok(()) => hub.set.hk_error = None,
             Err(e) => {
                 hub.set.hk_error = Some(e);
-                hub.set.draft.hotkey_launcher = hub.hk.launch.1.clone();
-                hub.set.draft.hotkey_text = hub.hk.text.1.clone();
-                hub.set.draft.right_ctrl = hub.hk.rctrl;
+                let d = &mut hub.set.draft;
+                d.hotkey_launcher = hub.hk.keys[0].1.clone();
+                d.hotkey_text = hub.hk.keys[1].1.clone();
+                d.hotkey_clip = hub.hk.keys[2].1.clone();
+                d.hotkey_shot = hub.hk.keys[3].1.clone();
+                d.right_ctrl = hub.hk.rctrl;
             }
         }
     }
@@ -335,6 +338,14 @@ fn general(hub: &mut Hub, ui: &mut Ui) {
         divider(ui);
         row(ui, "Дії з виділеним текстом", "Виправити, перекласти, скоротити…", |ui| {
             w::hotkey_field(ui, "hk_text", &mut s.draft.hotkey_text);
+        });
+        divider(ui);
+        row(ui, "Історія буфера обміну", "Скопійовані тексти й картинки; Enter вставляє у попереднє вікно", |ui| {
+            w::hotkey_field(ui, "hk_clip", &mut s.draft.hotkey_clip);
+        });
+        divider(ui);
+        row(ui, "Скріншот → ШІ", "Виділи область екрана — хаб розпізнає текст і запропонує дії", |ui| {
+            w::hotkey_field(ui, "hk_shot", &mut s.draft.hotkey_shot);
         });
         divider(ui);
         row(ui, "Лише правий Ctrl", "Комбінації з Ctrl спрацьовують тільки від правого Ctrl — лівий лишається програмам", |ui| {
@@ -472,6 +483,16 @@ fn launcher(hub: &mut Hub, ui: &mut Ui) {
         divider(ui);
         row(ui, "Wi-Fi і Bluetooth", "Клік — увімкнути/вимкнути, правий клік — параметри Windows", |ui| {
             w::toggle(ui, &mut s.draft.quick_radios);
+        });
+        divider(ui);
+        row(ui, "Звук і медіа", "Гучність, вибір навушників/колонок, пауза й перемикання треків", |ui| {
+            w::toggle(ui, &mut s.draft.quick_audio);
+        });
+        divider(ui);
+        row(ui, "Історія буфера обміну", "Лише в пам'яті хабу, зникає після виходу. Паролі з менеджерів паролів не зберігаються", |ui| {
+            if w::toggle(ui, &mut s.draft.clip_history).changed() && !s.draft.clip_history {
+                crate::cliphist::clear();
+            }
         });
         divider(ui);
         row(ui, "Заряд мишки", "З програми AJ159 — внизу ліворуч, клік відкриває програму", |ui| {
@@ -1094,7 +1115,8 @@ fn about(hub: &mut Hub, ui: &mut Ui) {
     section(ui, "Гарячі клавіші");
     let cfg = config::get();
     group(ui, |ui| {
-        for (k, what) in [(crate::shown_hotkey(&cfg.hotkey_launcher), "Відкрити хаб"), (crate::shown_hotkey(&cfg.hotkey_text), "Дії з виділеним текстом")] {
+        for (k, what) in [(crate::shown_hotkey(&cfg.hotkey_launcher), "Відкрити хаб"), (crate::shown_hotkey(&cfg.hotkey_text), "Дії з виділеним текстом"),
+                          (crate::shown_hotkey(&cfg.hotkey_clip), "Історія буфера обміну"), (crate::shown_hotkey(&cfg.hotkey_shot), "Скріншот → ШІ")] {
             row(ui, what, "", |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for part in k.split('+').rev() {
