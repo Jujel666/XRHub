@@ -6,7 +6,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.3.1"
+    MARKETING_VERSION: "0.4.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
   XRHub:
@@ -28,6 +28,7 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIRequiresFullScreen: true
+        UIBackgroundModes: [audio]
         NSCameraUsageDescription: XR Hub робить фото за командою з твого Telegram-бота.
         NSLocalNetworkUsageDescription: XR Hub звертається до ПК, станції Marstek і роутера у домашній мережі.
         NSAppTransportSecurity:

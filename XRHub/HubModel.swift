@@ -24,6 +24,7 @@ final class HubModel: ObservableObject {
         guard !started else { return }
         started = true
         UIApplication.shared.isIdleTimerDisabled = true
+        BackgroundKeeper.shared.start()
         UIDevice.current.isBatteryMonitoringEnabled = true
         NotificationCenter.default.addObserver(
             forName: UIDevice.batteryStateDidChangeNotification, object: nil, queue: .main
@@ -177,7 +178,15 @@ final class HubModel: ObservableObject {
         defer { waking = false }
         let direct = Net.sendMagicPacket(mac: Cfg.pcMAC, targets: [Cfg.broadcast, Cfg.pcIP])
         add(direct ? "Magic packet надіслано напряму" : "Прямий magic packet не пройшов (очікувано без entitlement)")
-        if Cfg.useShortcut { runWakeShortcut() }
+        if Cfg.useShortcut {
+            if isActive { runWakeShortcut() }
+            else {
+                add("XR заблокований — команду «\(Cfg.wakeShortcut)» запустити не можна")
+                if let chat {
+                    await tg.send(token: Cfg.token, chat: chat, text: "🔒 XR заблокований, а iOS не дозволяє запускати «Команди» із заблокованого екрана. Пробую лише прямий сигнал. Надійно: надішли на XR iMessage «Розбуди ПК» (автоматизація) або розблокуй XR.")
+                }
+            }
+        }
         if let chat { await tg.send(token: Cfg.token, chat: chat, text: "⚡ Буджу ПК… Чекаю до 3 хв.") }
 
         let started = Date()
@@ -235,7 +244,13 @@ final class HubModel: ObservableObject {
     }
 
     /// Запускає будь-яку швидку команду на XR. Текст передається їй як вхідні дані, результат повертається в чат.
+    var isActive: Bool { UIApplication.shared.applicationState == .active }
+
     func runShortcut(_ name: String, input: String?, chat: Int64) {
+        guard isActive else {
+            Task { await tg.send(token: Cfg.token, chat: chat, text: "🔒 XR заблокований: iOS не запускає «Команди» із заблокованого екрана. Розблокуй XR і спробуй ще раз.") }
+            return
+        }
         var c = URLComponents(string: "shortcuts://x-callback-url/run-shortcut")!
         var q = [
             URLQueryItem(name: "name", value: name),
@@ -260,6 +275,10 @@ final class HubModel: ObservableObject {
     }
 
     func sendPhoto(front: Bool, chat: Int64) async {
+        guard isActive else {
+            await tg.send(token: Cfg.token, chat: chat, text: "🔒 XR заблокований: iOS вимикає камеру для всіх застосунків, поки екран заблокований.")
+            return
+        }
         do {
             let jpeg = try await phone.photo(front: front)
             let ok = await tg.sendPhoto(token: Cfg.token, chat: chat, jpeg: jpeg,
