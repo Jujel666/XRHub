@@ -230,9 +230,13 @@ fn policy_factory() -> Option<IAudioPolicyConfigFactory> {
     unsafe { windows::Win32::System::WinRT::RoGetActivationFactory(&name).ok() }
 }
 
-/// Вивід процесу `pid` — у пристрій `id` (None — як у системи за замовчуванням).
-fn set_app_device(f: &IAudioPolicyConfigFactory, pid: u32, id: Option<&str>) -> windows::core::Result<()> {
-    let full = id.map(|id| format!(r"\\?\SWD#MMDEVAPI#{id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}")).unwrap_or_default();
+fn full_id(id: &str) -> String {
+    format!(r"\\?\SWD#MMDEVAPI#{id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}")
+}
+
+/// Вивід процесу `pid` — у пристрій (повний шлях, як повертає Windows; порожньо — як у системи).
+/// Процеси без звуку Windows відхиляє з E_INVALIDARG.
+fn set_app_device(f: &IAudioPolicyConfigFactory, pid: u32, full: &str) -> windows::core::Result<()> {
     let h = windows::core::HSTRING::from(full);
     unsafe {
         let raw: *mut std::ffi::c_void = std::mem::transmute_copy(&h);
@@ -241,6 +245,16 @@ fn set_app_device(f: &IAudioPolicyConfigFactory, pid: u32, id: Option<&str>) -> 
         }
     }
     Ok(())
+}
+
+/// Куди зараз направлено процес (повний шлях; порожньо — за замовчуванням). None — у процесу немає звуку.
+fn get_app_device(f: &IAudioPolicyConfigFactory, pid: u32) -> Option<String> {
+    unsafe {
+        let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
+        f.GetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, &mut out).ok().ok()?;
+        let h: windows::core::HSTRING = std::mem::transmute(out);
+        Some(h.to_string())
+    }
 }
 
 /// Підключені пристрої виводу (без гучності й «що грає» — для фонової перевірки).
@@ -265,14 +279,14 @@ pub static ROUTES: std::sync::Mutex<Vec<(String, Option<String>)>> = std::sync::
 /// Остання помилка правил (напр. непідтримувана версія Windows).
 pub static ROUTE_ERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// Фонова перевірка правил раз на 3 с: підключились навушники — програма грає в них, відключились — назад
-/// у пристрій за замовчуванням. Працює й коли вікно хабу сховане.
+/// Фонова перевірка правил раз на 3 с: підключились навушники — програма грає в них, відключились — туди,
+/// куди грала до цього (як було налаштовано в Windows). Працює й коли вікно хабу сховане.
 pub fn spawn_router() {
     std::thread::spawn(|| {
         com();
         let mut factory: Option<IAudioPolicyConfigFactory> = None;
-        // pid → куди ми його направили (лише ті, що міняв хаб)
-        let mut applied: std::collections::HashMap<u32, Option<String>> = Default::default();
+        // pid → (що поставив хаб, що було до хабу) — лише процеси, які хаб направив у пристрій
+        let mut applied: std::collections::HashMap<u32, (String, String)> = Default::default();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3));
             let rules: Vec<_> = crate::config::get().audio_rules.iter()
@@ -292,6 +306,7 @@ pub fn spawn_router() {
             let f = factory.as_ref().unwrap();
             let devs = devices();
             let procs = crate::shell::processes();
+            // pid → пристрій за правилом (None — пристрій зараз відключений)
             let mut want: std::collections::HashMap<u32, Option<String>> = Default::default();
             let mut routes = vec![];
             for r in &rules {
@@ -300,34 +315,35 @@ pub fn spawn_router() {
                 let exe = r.app.trim().to_lowercase();
                 let exe = if exe.ends_with(".exe") { exe } else { format!("{exe}.exe") };
                 for (pid, _) in procs.iter().filter(|(_, n)| *n == exe) {
-                    want.insert(*pid, dev.map(|d| d.id.clone()));
+                    want.insert(*pid, dev.map(|d| full_id(&d.id)));
                 }
                 routes.push((r.app.clone(), dev.map(|d| d.name.clone())));
             }
-            // процеси, які ми направляли, але правило вже не діє — повертаємо системі
-            for (pid, cur) in applied.clone() {
-                if !want.contains_key(&pid) {
-                    if cur.is_some() && procs.iter().any(|(p, _)| *p == pid) {
-                        let _ = set_app_device(f, pid, None);
-                    }
-                    applied.remove(&pid);
-                }
-            }
             let mut err = None;
-            for (pid, target) in want {
-                let before = applied.get(&pid);
-                // нове правило без навушників — нічого не чіпаємо (не збиваємо ручне налаштування Windows)
-                if before.is_none() && target.is_none() {
-                    applied.insert(pid, None);
+            // направлені хабом, але пристрій відключився або правило зняли — повертаємо як було
+            for (pid, (_, orig)) in applied.clone() {
+                if want.get(&pid).is_some_and(|t| t.is_some()) {
                     continue;
                 }
-                if before != Some(&target) {
-                    match set_app_device(f, pid, target.as_deref()) {
-                        Ok(()) => {
-                            applied.insert(pid, target);
-                        }
-                        Err(e) => err = Some(format!("Не вдалося перенаправити звук: {}", e.message())),
+                if procs.iter().any(|(p, _)| *p == pid) {
+                    let _ = set_app_device(f, pid, &orig);
+                }
+                applied.remove(&pid);
+            }
+            for (pid, target) in want {
+                let Some(target) = target else { continue };
+                if applied.get(&pid).is_some_and(|(t, _)| *t == target) {
+                    continue;
+                }
+                // у процесу немає звуку (Chrome має багато службових процесів) — пропускаємо
+                let Some(cur) = get_app_device(f, pid) else { continue };
+                let orig = applied.get(&pid).map(|(_, o)| o.clone()).unwrap_or(cur);
+                match set_app_device(f, pid, &target) {
+                    Ok(()) => {
+                        applied.insert(pid, (target, orig));
                     }
+                    Err(e) if e.code().0 == 0x80070057u32 as i32 => {}
+                    Err(e) => err = Some(format!("Не вдалося перенаправити звук: {}", e.message())),
                 }
             }
             *ROUTE_ERR.lock().unwrap() = err;
@@ -338,22 +354,16 @@ pub fn spawn_router() {
 
 #[cfg(test)]
 mod tests {
-    /// Чи доступний вибір пристрою для окремої програми і які пристрої видно.
+    /// Діагностика: куди направлені процеси chrome.exe (нічого не змінює).
     #[test]
     #[ignore]
     fn policy_factory_available() {
         super::com();
-        let f = super::policy_factory();
-        println!("factory: {}", f.is_some());
-        for d in super::devices() {
-            println!("{} | {}", d.name, d.id);
+        let f = super::policy_factory().expect("factory");
+        for (pid, _) in crate::shell::processes().into_iter().filter(|(_, n)| n == "chrome.exe") {
+            if let Some(cur) = super::get_app_device(&f, pid) {
+                println!("chrome {pid}: '{cur}'");
+            }
         }
-        assert!(f.is_some());
-        // процес самого тесту: направити в перший пристрій і повернути як було
-        let f = f.unwrap();
-        let d = super::devices();
-        let pid = std::process::id();
-        super::set_app_device(&f, pid, Some(&d[0].id)).unwrap();
-        super::set_app_device(&f, pid, None).unwrap();
     }
 }

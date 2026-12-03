@@ -1265,7 +1265,7 @@ impl Hub {
         }
         ui.add_space(14.0);
         ui.label(RichText::new("Звук програм").font(semibold(13.5)));
-        ui.label(RichText::new("Програма грає в пристрій, коли він підключений; коли відключений — у пристрій за замовчуванням.")
+        ui.label(RichText::new("Програма грає в пристрій, коли він підключений; коли відключений — туди, куди грала раніше (як налаштовано у Windows).")
             .size(12.0).color(pal.text2));
         ui.add_space(6.0);
         let devices: Vec<String> = self.status.lock().unwrap().audio.as_ref()
@@ -1299,7 +1299,7 @@ impl Hub {
                         let (t, c) = match (r.enabled, live) {
                             (false, _) => ("вимкнено".to_string(), pal.text3),
                             (true, Some(_)) => ("грає в пристрій".to_string(), pal.green),
-                            (true, None) => ("пристрій відключено — за замовчуванням".to_string(), pal.text3),
+                            (true, None) => ("пристрій відключено — грає як налаштовано у Windows".to_string(), pal.text3),
                         };
                         ui.label(RichText::new(t).size(12.0).color(c));
                     });
