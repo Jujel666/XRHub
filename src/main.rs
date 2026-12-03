@@ -515,47 +515,6 @@ impl Hub {
         }
     }
 
-    /// Швидке керування дисплеєм: пресет і повзунок гами.
-    fn display_row(&mut self, ui: &mut egui::Ui) {
-        let pal = p();
-        let mut cfg = (*config::get()).clone();
-        let before = cfg.clone();
-        let mut save = false;
-        egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("☀").size(16.0).color(Color32::from_rgb(0xFF, 0xD6, 0x0A)));
-                ui.label(RichText::new("Дисплей").size(13.5));
-                ui.add_space(6.0);
-                let mut v = if cfg.display_custom { "custom".to_string() } else { "normal".to_string() };
-                if widgets::segmented(ui, &mut v, &[("normal", "Звичайний"), ("custom", "Свій")]) {
-                    cfg.display_custom = v == "custom";
-                    save = true;
-                }
-                ui.add_space(8.0);
-                ui.label(RichText::new("Гама").size(12.5).color(pal.text2));
-                let r = ui.add(egui::Slider::new(&mut cfg.gamma, 0.5..=2.0).step_by(0.01).fixed_decimals(2));
-                if r.changed() {
-                    cfg.display_custom = true;
-                }
-                // у файл — коли відпустив повзунок, на екран — одразу
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    save = true;
-                }
-            });
-        });
-        if cfg != before || save {
-            if let Err(e) = gamma::apply(cfg.display_custom, cfg.gamma_params()) {
-                self.note(e);
-            }
-            if save {
-                let _ = config::set(cfg);
-            } else {
-                // під час перетягування — лише в пам'яті, щоб не писати файл щокадру
-                config::set_in_memory(cfg);
-            }
-        }
-    }
 
 /// Звук: вимкнення, гучність, пристрій виводу; що грає і керування відтворенням.
     fn sound_row(&mut self, ui: &mut egui::Ui) {
@@ -811,32 +770,11 @@ impl Hub {
         });
     }
 
-    /// Варіант «Кнопка»: плитка, що розгортається в сітку іконок (як «приховані піктограми» Windows).
-    fn tray_button(&mut self, ui: &mut egui::Ui) {
+
+    /// Меню з усіма іконками трею під кнопкою `resp`.
+    fn tray_popup(&mut self, resp: &egui::Response, apps: &[shell::TrayApp]) {
         let pal = p();
-        let apps = self.status.lock().unwrap().tray.clone();
-        let label = format!("Трей · {}", apps.len());
-        wrap_for(ui, text_w(ui, &label) + 24.0 + 22.0 * apps.len().min(3) as f32 + 24.0);
-        let resp = egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 7)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                // перші три іконки — прев'ю
-                for a in apps.iter().take(3) {
-                    if let Some(t) = self.tray_texture(ui.ctx(), a) {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
-                        ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                    }
-                }
-                ui.add_space(4.0);
-                ui.label(RichText::new(label).size(13.5));
-                ui.label(RichText::new("⌄").size(12.0).color(pal.text3));
-            });
-        }).response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Трей"));
-        if resp.hovered() {
-            ui.painter().rect_filled(resp.rect, CornerRadius::same(12), pal.hover);
-        }
-        egui::Popup::menu(&resp).show(|ui| {
+        egui::Popup::menu(resp).show(|ui| {
             ui.label(RichText::new("Іконки трею").font(semibold(13.0)));
             ui.label(RichText::new("Клік — відкрити, правий клік — меню програми").size(11.5).color(pal.text3));
             ui.add_space(4.0);
@@ -853,42 +791,26 @@ impl Hub {
         });
     }
 
-    /// Плитки Wi-Fi і Bluetooth (як у швидких налаштуваннях Windows).
-    fn radio_tiles(&mut self, ui: &mut egui::Ui) {
-        let r = self.status.lock().unwrap().radios.clone();
-        for wifi in [true, false] {
-            let Some(on) = (if wifi { r.wifi } else { r.bt }) else { continue };
-            let label = match (wifi, on) {
-                (true, true) => r.ssid.clone().map(|s| {
-                    let s = if s.chars().count() > 14 { s.chars().take(13).collect::<String>() + "…" } else { s };
-                    format!("Wi-Fi · {s}")
-                }).unwrap_or("Wi-Fi".into()),
-                (true, false) => "Wi-Fi вимк.".into(),
-                (false, true) => "Bluetooth".into(),
-                (false, false) => "Bluetooth вимк.".into(),
-            };
-            wrap_for(ui, text_w(ui, &label) + 50.0);
-            let resp = quick_tile(ui, if wifi { paint_wifi } else { paint_bt }, &label, on)
-                .on_hover_text(if wifi { "Клік — увімкнути/вимкнути Wi-Fi\nПравий клік — параметри мережі" }
-                               else { "Клік — увімкнути/вимкнути Bluetooth\nПравий клік — параметри Bluetooth" });
-            if resp.clicked() {
-                // одразу показуємо новий стан, справжній прийде з наступним опитуванням
-                {
-                    let mut s = self.status.lock().unwrap();
-                    if wifi { s.radios.wifi = Some(!on); s.radios.ssid = None; } else { s.radios.bt = Some(!on); }
+
+    /// Клік — увімкнути/вимкнути радіо, правий клік — його параметри Windows.
+    fn radio_click(&mut self, ui: &egui::Ui, resp: &egui::Response, wifi: bool, on: bool) {
+        if resp.clicked() {
+            // одразу показуємо новий стан, справжній прийде з наступним опитуванням
+            {
+                let mut s = self.status.lock().unwrap();
+                if wifi { s.radios.wifi = Some(!on); s.radios.ssid = None; } else { s.radios.bt = Some(!on); }
+            }
+            shell::set_radio(wifi, !on, |res| {
+                if let Err(e) = res {
+                    *RADIO_ERR.lock().unwrap() = Some(e);
+                    wake();
                 }
-                shell::set_radio(wifi, !on, |res| {
-                    if let Err(e) = res {
-                        *RADIO_ERR.lock().unwrap() = Some(e);
-                        wake();
-                    }
-                });
-            }
-            if resp.secondary_clicked() {
-                shell::open_settings(if wifi { "ms-settings:network-wifi" } else { "ms-settings:bluetooth" });
-                let ctx = ui.ctx().clone();
-                self.hide(&ctx);
-            }
+            });
+        }
+        if resp.secondary_clicked() {
+            shell::open_settings(if wifi { "ms-settings:network-wifi" } else { "ms-settings:bluetooth" });
+            let ctx = ui.ctx().clone();
+            self.hide(&ctx);
         }
     }
 
@@ -1129,7 +1051,7 @@ impl Hub {
         self.footer(ui, if self.job.is_some() {
             &[("Esc", "Назад")]
         } else if self.query.trim().is_empty() {
-            &[("⏎", "Відкрити"), ("?", "Запитати ШІ"), ("Esc", "Закрити")]
+            &[]
         } else {
             &[("↑↓", "Вибір"), ("⏎", "Відкрити"), ("Esc", "Закрити")]
         });
@@ -1198,9 +1120,9 @@ impl Hub {
         let ctx = ui.ctx().clone();
         let pal = p();
         let cfg = config::get();
+        let s = self.status.lock().unwrap().clone();
+        let gap = 8.0;
         if cfg.show_status {
-            let s = self.status.lock().unwrap().clone();
-            let gap = 8.0;
             let tile_w = (ui.available_width() - 3.0 * gap) / 4.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -1220,79 +1142,169 @@ impl Hub {
                     None => ring_tile(ui, tile_w, "Відеокарта", 0.0, "—".into(), "NVIDIA не знайдено".into(), pal.text3),
                 }
             });
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                match (&s.llm, s.llm_checked) {
-                    (_, false) => chip(ui, pal.text3, "ШІ: перевіряю…"),
-                    (Some(m), true) => chip(ui, pal.green, &format!("ШІ: {m}")),
-                    (None, true) => chip(ui, pal.text3, "ШІ: модель не завантажена"),
-                }
-                if let Some(m) = &s.agent_mode {
-                    chip(ui, if m == "OFF" { pal.text3 } else { pal.green }, &format!("Агент: {m}"));
-                }
-                if let Some(v) = s.voice_input {
-                    chip(ui, if v { pal.green } else { pal.text3 }, if v { "Голосовий ввід працює" } else { "Голосовий ввід вимкнено" });
-                }
-            });
-            ui.add_space(10.0);
+            ui.add_space(gap);
         }
-        self.display_row(ui);
-        ui.add_space(12.0);
-        self.modules_row(ui);
-        ui.add_space(12.0);
-        if cfg.tray_style == "row" {
-            self.tray_row(ui);
-            ui.add_space(12.0);
+
+        // квадратні кнопки в один ряд
+        #[derive(Clone, Copy)]
+        enum T { Wifi(bool), Bt(bool), Game, Tray, Clip, Shot, Chat, Settings }
+        let mut tiles = vec![];
+        if cfg.quick_radios {
+            if let Some(on) = s.radios.wifi { tiles.push(T::Wifi(on)); }
+            if let Some(on) = s.radios.bt { tiles.push(T::Bt(on)); }
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-            if cfg.quick_radios {
-                self.radio_tiles(ui);
-            }
-            if cfg.tray_style == "button" {
-                self.tray_button(ui);
-            }
-            let game = if game_on() { "Ігровий режим увімк." } else { "Ігровий режим" };
-            wrap_for(ui, text_w(ui, game) + 62.0);
-            if action_tile(ui, "🎮", game, game_on()).clicked() {
-                self.toggle_game();
-            }
-            wrap_for(ui, text_w(ui, "Буфер обміну") + 62.0);
-            if action_tile(ui, "📋", "Буфер обміну", false)
-                .on_hover_text(format!("Історія скопійованого · {}", shown_hotkey(&cfg.hotkey_clip))).clicked() {
-                self.clip_view = true;
-                self.query.clear();
-                self.focus_input = true;
-            }
-            wrap_for(ui, text_w(ui, "Скріншот → ШІ") + 62.0);
-            if action_tile(ui, "✂", "Скріншот → ШІ", false)
-                .on_hover_text(format!("Виділи область екрана — хаб розпізнає текст · {}", shown_hotkey(&cfg.hotkey_shot))).clicked() {
-                self.hide(&ctx);
-                shot::start(|r| post(Request::Shot(r)));
-            }
-            if !cfg.agent_dir.is_empty() {
-                wrap_for(ui, text_w(ui, "Чат з агентом") + 62.0);
-                if action_tile(ui, "💬", "Чат з агентом", false).clicked() {
-                    self.show(&ctx, Mode::Chat);
+        tiles.push(T::Game);
+        if cfg.tray_style == "button" { tiles.push(T::Tray); }
+        tiles.push(T::Clip);
+        tiles.push(T::Shot);
+        if !cfg.agent_dir.is_empty() { tiles.push(T::Chat); }
+        tiles.push(T::Settings);
+        let n = tiles.len() as f32;
+        let tw = (ui.available_width() - gap * (n - 1.0)) / n;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for t in tiles {
+                match t {
+                    T::Wifi(on) => {
+                        let tip = s.radios.ssid.clone().filter(|_| on).map(|x| format!("Мережа: {x}\n")).unwrap_or_default();
+                        let r = square_tile(ui, tw, TileIcon::Paint(paint_wifi), if on { "Wi-Fi" } else { "Wi-Fi вимк." }, on)
+                            .on_hover_text(format!("{tip}Клік — увімкнути/вимкнути\nПравий клік — параметри мережі"));
+                        self.radio_click(ui, &r, true, on);
+                    }
+                    T::Bt(on) => {
+                        let r = square_tile(ui, tw, TileIcon::Paint(paint_bt), if on { "Bluetooth" } else { "Bluetooth вимк." }, on)
+                            .on_hover_text("Клік — увімкнути/вимкнути\nПравий клік — параметри Bluetooth");
+                        self.radio_click(ui, &r, false, on);
+                    }
+                    T::Game => {
+                        if square_tile(ui, tw, TileIcon::Glyph("🎮"), "Гра", game_on())
+                            .on_hover_text("Ігровий режим · налаштування на вкладці «Гра»").clicked() {
+                            self.toggle_game();
+                        }
+                    }
+                    T::Tray => {
+                        let r = square_tile(ui, tw, TileIcon::Glyph("▦"), &format!("Трей · {}", s.tray.len()), false);
+                        self.tray_popup(&r, &s.tray);
+                    }
+                    T::Clip => {
+                        if square_tile(ui, tw, TileIcon::Glyph("📋"), "Буфер", false)
+                            .on_hover_text(format!("Історія скопійованого · {}", shown_hotkey(&cfg.hotkey_clip))).clicked() {
+                            self.clip_view = true;
+                            self.query.clear();
+                            self.focus_input = true;
+                        }
+                    }
+                    T::Shot => {
+                        if square_tile(ui, tw, TileIcon::Glyph("✂"), "Скрін → ШІ", false)
+                            .on_hover_text(format!("Виділи область екрана — хаб розпізнає текст · {}", shown_hotkey(&cfg.hotkey_shot))).clicked() {
+                            self.hide(&ctx);
+                            shot::start(|r| post(Request::Shot(r)));
+                        }
+                    }
+                    T::Chat => {
+                        if square_tile(ui, tw, TileIcon::Glyph("💬"), "Агент", false).on_hover_text("Чат з AI-агентом").clicked() {
+                            self.show(&ctx, Mode::Chat);
+                        }
+                    }
+                    T::Settings => {
+                        if square_tile(ui, tw, TileIcon::Glyph("⚙"), "Параметри", false).on_hover_text("Налаштування хабу").clicked() {
+                            self.show(&ctx, Mode::Settings);
+                        }
+                    }
                 }
-            }
-            wrap_for(ui, text_w(ui, "Налаштування") + 62.0);
-            if action_tile(ui, "⚙", "Налаштування", false).clicked() {
-                self.show(&ctx, Mode::Settings);
             }
         });
         if let Some(e) = RADIO_ERR.lock().unwrap().take() {
             self.note(e);
         }
-        ui.add_space(10.0);
+        ui.add_space(gap + 2.0);
+        self.gamma_slider(ui);
+        if cfg.quick_audio {
+            ui.add_space(4.0);
+            self.volume_slider(ui);
+        }
+        ui.add_space(gap + 2.0);
+        self.modules_row(ui);
+        if cfg.tray_style == "row" {
+            ui.add_space(gap);
+            self.tray_row(ui);
+        }
+    }
+
+    /// Повзунок гами: ☀ ——●—— 1.50 (правий клік по значку — звичайне калібрування Windows).
+    fn gamma_slider(&mut self, ui: &mut egui::Ui) {
+        let pal = p();
+        let mut cfg = (*config::get()).clone();
+        let before = cfg.clone();
+        let mut save = false;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for k in shown_hotkey(&cfg.hotkey_text).split('+') {
-                widgets::keycap(ui, k);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let sun = ui.add(egui::Button::new(RichText::new("☀").size(16.0).color(Color32::from_rgb(0xFF, 0xD6, 0x0A))).frame(false))
+                .on_hover_text(if cfg.display_custom { "Гама дисплея\nКлік — повернути звичайне калібрування Windows" } else { "Гама дисплея: звичайна" })
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if sun.clicked() && cfg.display_custom {
+                cfg.display_custom = false;
+                save = true;
             }
-            ui.label(RichText::new("— дії з виділеним текстом у будь-якій програмі").size(12.0).color(pal.text2));
+            let value = if cfg.display_custom { format!("Гама {:.2}", cfg.gamma) } else { "Гама: звичайна".into() };
+            ui.spacing_mut().slider_width = ui.available_width() - 130.0;
+            let r = ui.add(egui::Slider::new(&mut cfg.gamma, 0.5..=2.0).step_by(0.01).show_value(false));
+            if r.changed() {
+                cfg.display_custom = true;
+            }
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                save = true;
+            }
+            ui.label(RichText::new(value).size(12.5).color(pal.text2));
         });
+        if cfg != before || save {
+            if let Err(e) = gamma::apply(cfg.display_custom, cfg.gamma_params()) {
+                self.note(e);
+            }
+            if save {
+                let _ = config::set(cfg);
+            } else {
+                config::set_in_memory(cfg);
+            }
+        }
+    }
+
+    /// Повзунок гучності: 🔊 ——●—— 50% · пристрій (клік по пристрою — вкладка «Звук»).
+    fn volume_slider(&mut self, ui: &mut egui::Ui) {
+        let pal = p();
+        let Some(mut a) = self.status.lock().unwrap().audio.clone() else { return };
+        let before = a.clone();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let glyph = if a.muted || a.volume <= 0.001 { "🔇" } else if a.volume < 0.4 { "🔉" } else { "🔊" };
+            let m = ui.add(egui::Button::new(RichText::new(glyph).size(15.0).color(pal.accent)).frame(false))
+                .on_hover_text(if a.muted { "Увімкнути звук" } else { "Вимкнути звук" })
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if m.clicked() {
+                a.muted = !a.muted;
+                audio::set_mute(a.muted);
+            }
+            let mut pct = (a.volume * 100.0).round();
+            ui.spacing_mut().slider_width = ui.available_width() - 130.0;
+            if ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).step_by(1.0).show_value(false)).changed() {
+                a.volume = pct / 100.0;
+                a.muted = false;
+                audio::set_volume(a.volume);
+            }
+            let dev = a.devices.iter().find(|d| d.id == a.default_id).map(|d| d.name.clone()).unwrap_or_default();
+            let dev = dev.split(" (").next().unwrap_or("").to_string();
+            let txt = if dev.is_empty() { format!("{pct:.0}%") } else { format!("{pct:.0}% · {dev}") };
+            let l = ui.add(egui::Label::new(RichText::new(txt).size(12.5).color(if a.muted { pal.text3 } else { pal.text2 }))
+                .truncate().sense(Sense::click()))
+                .on_hover_text("Пристрій виводу — клік відкриває вкладку «Звук»")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if l.clicked() {
+                self.tab = 1;
+            }
+        });
+        if a != before {
+            self.status.lock().unwrap().audio = Some(a);
+        }
     }
 
     /// «Звук»: гучність, пристрій, медіа і правила для окремих програм.
@@ -1745,6 +1757,30 @@ impl Hub {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if hints.is_empty() {
+                        // головний екран: стан ШІ, агента й голосового вводу
+                        let s = self.status.lock().unwrap().clone();
+                        let mut parts: Vec<(String, Color32)> = vec![];
+                        parts.push(match (&s.llm, s.llm_checked) {
+                            (_, false) => ("ШІ: перевіряю…".into(), pal.text3),
+                            (Some(m), true) => (format!("ШІ: {m}"), pal.green),
+                            (None, true) => ("ШІ: не завантажено".into(), pal.text3),
+                        });
+                        if let Some(m) = &s.agent_mode {
+                            parts.push((format!("Агент: {m}"), if m == "OFF" { pal.text3 } else { pal.green }));
+                        }
+                        if let Some(v) = s.voice_input {
+                            parts.push((if v { "Голос: працює" } else { "Голос: вимк." }.into(), if v { pal.green } else { pal.text3 }));
+                        }
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (i, (t, c)) in parts.iter().rev().enumerate() {
+                            if i > 0 {
+                                ui.label(RichText::new("·").size(12.0).color(pal.text3));
+                            }
+                            ui.label(RichText::new(t).size(12.0).color(*c));
+                        }
+                        return;
+                    }
                     let rev: Vec<_> = hints.iter().rev().cloned().collect();
                     ui.spacing_mut().item_spacing.x = 5.0;
                     for (k, what) in rev {
@@ -2115,35 +2151,8 @@ fn chip(ui: &mut egui::Ui, dot: Color32, text: &str) {
     });
 }
 
-/// У рядку з перенесенням: якщо плитка такої ширини вже не влазить — новий рядок.
-fn wrap_for(ui: &mut egui::Ui, w: f32) {
-    if ui.available_size_before_wrap().x < w {
-        ui.end_row();
-    }
-}
 
-fn text_w(ui: &egui::Ui, s: &str) -> f32 {
-    ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(13.5), Color32::WHITE).size().x
-}
 
-fn quick_tile(ui: &mut egui::Ui, icon: fn(&egui::Painter, egui::Pos2, Color32), label: &str, active: bool) -> egui::Response {
-    let pal = p();
-    let fill = if active { pal.accent } else { pal.group };
-    let tc = if active { Color32::WHITE } else { pal.text };
-    let resp = egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
-            icon(ui.painter(), r.center(), tc);
-            ui.add(egui::Label::new(RichText::new(label).size(13.5).color(tc)).truncate());
-        });
-    }).response.interact(Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
-    if resp.hovered() && !active {
-        ui.painter().rect_filled(resp.rect, CornerRadius::same(12), pal.hover);
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
 
 fn paint_wifi(p: &egui::Painter, c: egui::Pos2, col: Color32) {
     let base = c + egui::vec2(0.0, 6.0);
@@ -2189,23 +2198,33 @@ fn paint_mouse(p: &egui::Painter, c: egui::Pos2, col: Color32, level: Option<u8>
     p.line_segment([egui::pos2(c.x, body.top() + 2.5), egui::pos2(c.x, body.top() + 6.0)], Stroke::new(1.3, col));
 }
 
-/// Картка інструмента: значок, назва, опис, гаряча клавіша.
-fn action_tile(ui: &mut egui::Ui, glyph: &str, label: &str, active: bool) -> egui::Response {
+enum TileIcon {
+    Paint(fn(&egui::Painter, egui::Pos2, Color32)),
+    Glyph(&'static str),
+}
+
+/// Квадратна кнопка: значок зверху, підпис знизу (головний екран).
+fn square_tile(ui: &mut egui::Ui, w: f32, icon: TileIcon, label: &str, active: bool) -> egui::Response {
     let pal = p();
-    let fill = if active { pal.accent } else { pal.group };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 62.0), Sense::click());
     let tc = if active { Color32::WHITE } else { pal.text };
-    let resp = egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(glyph).size(16.0).color(tc));
-            ui.label(RichText::new(label).size(13.5).color(tc));
-        });
-    }).response.interact(Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    ui.painter().rect_filled(rect, CornerRadius::same(12), if active { pal.accent } else { pal.group });
     if resp.hovered() && !active {
-        ui.painter().rect_filled(resp.rect, CornerRadius::same(12), pal.hover);
+        ui.painter().rect_filled(rect, CornerRadius::same(12), pal.hover);
     }
+    let ic = egui::pos2(rect.center().x, rect.top() + 22.0);
+    match icon {
+        TileIcon::Paint(f) => f(ui.painter(), ic, tc),
+        TileIcon::Glyph(g) => {
+            ui.painter().text(ic, egui::Align2::CENTER_CENTER, g, FontId::proportional(18.0), tc);
+        }
+    }
+    let galley = ui.painter().layout(label.to_string(), FontId::proportional(12.0), tc, w - 8.0);
+    ui.painter().galley(egui::pos2(rect.center().x - galley.size().x / 2.0, rect.top() + 40.0), galley, tc);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+
 
 impl eframe::App for Hub {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
