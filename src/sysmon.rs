@@ -104,6 +104,49 @@ pub fn spawn(out: Arc<Mutex<Status>>, active: Arc<AtomicBool>, repaint: impl Fn(
     });
 }
 
+/// Разовий знімок стану (для керування з Telegram, коли вікно сховане і фонове опитування стоїть). ~0.3 с.
+pub fn snapshot() -> Status {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let cfg = crate::config::get();
+    let mut s = Status::default();
+    let mut cpu = CpuMeter::default();
+    cpu.sample();
+    if let Ok(mut sys) = System::new() {
+        sys.refresh_memory();
+        s.ram_used_gb = sys.used_memory() as f32 / 1e9;
+        s.ram_total_gb = sys.total_memory() as f32 / 1e9;
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        s.running = sys.processes().values().map(|p| p.name().to_string_lossy().to_lowercase()).collect();
+    }
+    s.voice_input = Some(s.running.contains("voice-input.exe"));
+    s.gpu = nvml_wrapper::Nvml::init().ok().and_then(|n| {
+        let d = n.device_by_index(0).ok()?;
+        let m = d.memory_info().ok()?;
+        Some(Gpu {
+            name: d.name().unwrap_or_default().replace("NVIDIA GeForce ", ""),
+            temp: d.temperature(nvml_wrapper::enum_wrappers::device::TemperatureSensor::Gpu).unwrap_or(0),
+            util: d.utilization_rates().map(|u| u.gpu).unwrap_or(0),
+            vram_used_gb: m.used as f32 / 1e9,
+            vram_total_gb: m.total as f32 / 1e9,
+        })
+    });
+    s.llm = crate::llm::loaded_model(&cfg);
+    s.llm_checked = true;
+    s.agent_mode = (!cfg.agent_dir.is_empty()).then(|| {
+        std::fs::read_to_string(std::path::Path::new(&cfg.agent_dir).join("state").join("mode.json")).ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+            .and_then(|v| v["mode"].as_str().map(str::to_uppercase))
+            .unwrap_or_else(|| "?".into())
+    });
+    s.radios = crate::shell::radios();
+    s.mouse = crate::shell::mouse();
+    s.station = crate::shell::station(&cfg.station_url);
+    s.audio = crate::audio::state();
+    std::thread::sleep(Duration::from_millis(300));
+    s.cpu = cpu.sample();
+    s
+}
+
 /// Ігровий режим: команди з налаштувань (cmd /c), без вікон. Повертає опис результату.
 pub fn run_commands(cmds: &[String]) -> String {
     use std::os::windows::process::CommandExt;

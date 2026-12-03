@@ -45,6 +45,10 @@ cargo test --release             # тести
 powershell -ExecutionPolicy Bypass -File installer\build.ps1   # зібрати dist\hub-setup-<версія>.exe
 ```
 
+**Керування з Telegram.** Хаб слухає `127.0.0.1:47811` (лише цей ПК) і приймає запити з токеном із
+`%APPDATA%\Hub\remote.token`: `GET /api/status`, `POST /api/action` з `{"op": "wifi|bt|game|display|volume|mute|media|audio_device|module|launcher", ...}` (див. `src/remote.rs`). Ним користується Telegram-бот AI-агента
+(меню «🧩 Хаб», `/hub`) та інструмент агента `hub`. Вимкнути: `"remote_enabled": false` у `hub.json`.
+
 Корисні ключі запуску: `--show [запит]`, `--settings [сторінка]`, `--text "текст"`,
 `--ctx <ask|summary|agent|copy|module> <шлях>`, `--clip`, `--chat`, `--register-shell`, `--unregister-shell`,
 `--export-icon <файл.ico>`.
@@ -82,6 +86,7 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1   # зібрати 
 | `src/shell.rs` | іконки трею, Wi-Fi/Bluetooth, заряд мишки, стан зарядної станції |
 | `src/ctxmenu.rs` | меню Провідника, черга запитів, підготовка файлів для ШІ, запуск агента |
 | `src/modules.rs` | «Мої програми» |
+| `src/remote.rs` | керування з Telegram-бота: локальний HTTP-сервер з токеном |
 | `src/llm.rs` | запити до OpenAI-сумісного сервера (LM Studio) |
 | `src/sysmon.rs` | стан ПК (фоновий потік) |
 | `src/gamma.rs` | гама/контраст дисплея |

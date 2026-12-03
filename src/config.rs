@@ -76,6 +76,9 @@ pub struct Config {
     pub brightness: f32,
     /// позиція вікна лаунчера після перетягування (точки); None — по центру екрана
     pub launcher_pos: Option<[f32; 2]>,
+    /// керування з Telegram-бота AI-агента: HTTP лише на 127.0.0.1, токен у remote.token (src/remote.rs)
+    pub remote_enabled: bool,
+    pub remote_port: u16,
 }
 
 impl Config {
@@ -143,6 +146,8 @@ impl Default for Config {
             contrast: 1.0,
             brightness: 0.0,
             launcher_pos: None,
+            remote_enabled: true,
+            remote_port: 47811,
         }
     }
 }

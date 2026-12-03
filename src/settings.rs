@@ -125,6 +125,15 @@ impl State {
     }
 
     /// Налаштування змінили поза вікном (напр. позиція лаунчера) — оновити чернетку, не гублячи правок.
+    /// Дисплей змінено ззовні (Telegram) — підтягнути в чернетку, щоб вона не затерла зміну.
+    pub fn refresh_display(&mut self) {
+        let c = config::get();
+        self.draft.display_custom = c.display_custom;
+        self.draft.gamma = c.gamma;
+        self.draft.contrast = c.contrast;
+        self.draft.brightness = c.brightness;
+    }
+
     pub fn open_draft_refresh(&mut self) {
         self.draft.launcher_pos = config::get().launcher_pos;
     }
@@ -987,7 +996,7 @@ fn game(hub: &mut Hub, ui: &mut Ui) {
     let mut toggle = false;
     section(ui, "Стан");
     group(ui, |ui| {
-        let mut on = hub.game;
+        let mut on = crate::game_on();
         row(ui, "Ігровий режим", "Вмикається також із трея та з лаунчера", |ui| {
             toggle = w::toggle(ui, &mut on).changed();
         });

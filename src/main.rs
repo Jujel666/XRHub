@@ -18,6 +18,7 @@ mod icon;
 mod llm;
 mod modules;
 mod rctrl;
+mod remote;
 mod settings;
 mod shot;
 mod shell;
@@ -59,6 +60,37 @@ static MENU: Mutex<Vec<MenuId>> = Mutex::new(Vec::new());
 static IDS: [AtomicU32; rctrl::N] = [const { AtomicU32::new(0) }; rctrl::N];
 /// помилка перемикання Wi-Fi/Bluetooth із фонового потоку
 static RADIO_ERR: Mutex<Option<String>> = Mutex::new(None);
+/// ігровий режим (глобально: його перемикає і вікно, і Telegram-бот через remote.rs)
+static GAME: AtomicBool = AtomicBool::new(false);
+/// стан змінено ззовні — оновити трей / чернетку налаштувань у наступному кадрі
+static GAME_DIRTY: AtomicBool = AtomicBool::new(false);
+static CFG_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub fn game_on() -> bool {
+    GAME.load(Ordering::Relaxed)
+}
+
+/// Увімкнути/вимкнути ігровий режим: команди з налаштувань виконуються у фоні.
+pub fn set_game(on: bool) {
+    GAME.store(on, Ordering::Relaxed);
+    let cfg = config::get();
+    let cmds = if on { cfg.game_on.clone() } else { cfg.game_off.clone() };
+    std::thread::spawn(move || {
+        let _ = sysmon::run_commands(&cmds);
+    });
+    GAME_DIRTY.store(true, Ordering::Relaxed);
+    wake();
+}
+
+/// Налаштування змінено ззовні (дисплей із Telegram).
+pub fn config_changed() {
+    CFG_DIRTY.store(true, Ordering::Relaxed);
+    wake();
+}
+
+pub fn post_launcher() {
+    post(Request::Launcher);
+}
 
 fn wake() {
     if let Some(c) = CTX.get() {
@@ -194,7 +226,6 @@ struct Hub {
     source_hwnd: isize,
     custom: String,
     job: Option<Job>,
-    game: bool,
     notice: Option<(String, Instant)>,
     tray: TrayIcon,
     menu_open: MenuItem,
@@ -326,13 +357,12 @@ impl Hub {
     }
 
     fn toggle_game(&mut self) {
-        self.game = !self.game;
-        let cfg = config::get();
-        let cmds = if self.game { cfg.game_on.clone() } else { cfg.game_off.clone() };
-        let on = self.game;
-        std::thread::spawn(move || {
-            let _ = sysmon::run_commands(&cmds);
-        });
+        set_game(!game_on());
+    }
+
+    /// Іконка трею й позначка в меню — за поточним станом ігрового режиму.
+    fn sync_game(&mut self) {
+        let on = game_on();
         self.menu_game.set_checked(on);
         let n = 32;
         if let Ok(i) = tray_icon::Icon::from_rgba(icon::draw(n, if on { icon::GAME } else { icon::BLUE }), n, n) {
@@ -886,6 +916,12 @@ impl Hub {
     }
 
     fn handle_external(&mut self, ctx: &egui::Context) {
+        if GAME_DIRTY.swap(false, Ordering::Relaxed) {
+            self.sync_game();
+        }
+        if CFG_DIRTY.swap(false, Ordering::Relaxed) {
+            self.set.refresh_display(); // інакше відкрите вікно налаштувань затре зміну старою чернеткою
+        }
         if let Some(r) = REQUEST.lock().unwrap().take() {
             match r {
                 Request::Launcher => {
@@ -1148,9 +1184,9 @@ impl Hub {
             if cfg.tray_style == "button" {
                 self.tray_button(ui);
             }
-            let game = if self.game { "Ігровий режим увімк." } else { "Ігровий режим" };
+            let game = if game_on() { "Ігровий режим увімк." } else { "Ігровий режим" };
             wrap_for(ui, text_w(ui, game) + 62.0);
-            if action_tile(ui, "🎮", game, self.game).clicked() {
+            if action_tile(ui, "🎮", game, game_on()).clicked() {
                 self.toggle_game();
             }
             wrap_for(ui, text_w(ui, "Буфер обміну") + 62.0);
@@ -2165,6 +2201,7 @@ fn main() -> eframe::Result {
         let status = Arc::new(Mutex::new(sysmon::Status::default()));
         let monitor_on = Arc::new(AtomicBool::new(false));
         sysmon::spawn(status.clone(), monitor_on.clone(), wake);
+        remote::spawn();
 
         // для перевірки без гарячих клавіш: hub.exe --show [запит] | --text "текст" | --settings [сторінка]
         let args: Vec<String> = std::env::args().collect();
@@ -2210,7 +2247,6 @@ fn main() -> eframe::Result {
             source_hwnd: 0,
             custom: String::new(),
             job: None,
-            game: false,
             notice: None,
             pending_taskbar: None,
             tray_tex: Default::default(),
