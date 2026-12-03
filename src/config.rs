@@ -19,6 +19,16 @@ impl Default for Action {
     }
 }
 
+/// Правило звуку: програма `app` (ім'я exe) грає в пристрій, у назві якого є `device`, коли він підключений;
+/// коли ні — у пристрій за замовчуванням.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct AudioRule {
+    pub enabled: bool,
+    pub app: String,
+    pub device: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -67,6 +77,18 @@ pub struct Config {
     pub agent_dir: String,
     pub game_on: Vec<String>,
     pub game_off: Vec<String>,
+    /// ігровий режим: підняти пріоритет гри (повноекранна програма) до «Високого»
+    pub game_boost: bool,
+    /// ігровий режим: увімкнути «Ігровий режим» Windows і вимкнути фоновий запис ігор (Game DVR)
+    pub game_win_mode: bool,
+    /// ігровий режим: хаб і його опитування — на мінімальному пріоритеті
+    pub game_quiet_hub: bool,
+    /// ігровий режим: закрити ці програми (ім'я exe), як кнопкою «Закрити»
+    pub game_close: Vec<String>,
+    /// вмикати ігровий режим самому, коли запущено повноекранну гру, і вимикати після її закриття
+    pub game_auto: bool,
+    /// куди грає звук окремих програм (напр. Chrome → AirPods, коли вони підключені)
+    pub audio_rules: Vec<AudioRule>,
     // програми, якими керує хаб
     pub modules: Vec<crate::modules::Module>,
     // дисплей: пресет «Звичайний» (калібрування Windows) або «Свій»
@@ -140,6 +162,12 @@ impl Default for Config {
             agent_dir: String::new(),
             game_on: vec![],
             game_off: vec![],
+            game_boost: true,
+            game_win_mode: false,
+            game_quiet_hub: true,
+            game_close: vec![],
+            game_auto: false,
+            audio_rules: vec![],
             modules: vec![],
             display_custom: false,
             gamma: 1.0,

@@ -191,3 +191,179 @@ fn now_playing() -> Option<NowPlaying> {
         .is_some_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
     Some(NowPlaying { title, artist: props.Artist().map(|a| a.to_string()).unwrap_or_default(), playing })
 }
+
+// ---------------------------------------------------------------- звук окремих програм
+// Той самий механізм, що «Параметри → Звук → Мікшер гучності → Пристрій виводу програми»
+// (недокументований IAudioPolicyConfigFactory; так робить і EarTrumpet). Windows 10 21H2+ / 11.
+// Перші три методи — IInspectable, далі 19 непотрібних нам — заглушки за порядком vtable.
+#[interface("ab3d4648-e242-459f-b02f-541c70306324")]
+unsafe trait IAudioPolicyConfigFactory: IUnknown {
+    fn i0(&self) -> HRESULT;
+    fn i1(&self) -> HRESULT;
+    fn i2(&self) -> HRESULT;
+    fn m0(&self) -> HRESULT;
+    fn m1(&self) -> HRESULT;
+    fn m2(&self) -> HRESULT;
+    fn m3(&self) -> HRESULT;
+    fn m4(&self) -> HRESULT;
+    fn m5(&self) -> HRESULT;
+    fn m6(&self) -> HRESULT;
+    fn m7(&self) -> HRESULT;
+    fn m8(&self) -> HRESULT;
+    fn m9(&self) -> HRESULT;
+    fn m10(&self) -> HRESULT;
+    fn m11(&self) -> HRESULT;
+    fn m12(&self) -> HRESULT;
+    fn m13(&self) -> HRESULT;
+    fn m14(&self) -> HRESULT;
+    fn m15(&self) -> HRESULT;
+    fn m16(&self) -> HRESULT;
+    fn m17(&self) -> HRESULT;
+    fn m18(&self) -> HRESULT;
+    fn SetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: EDataFlow, role: ERole, id: *mut std::ffi::c_void) -> HRESULT;
+    fn GetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: EDataFlow, role: ERole, id: *mut *mut std::ffi::c_void) -> HRESULT;
+    fn ClearAllPersistedApplicationDefaultEndpoints(&self) -> HRESULT;
+}
+
+fn policy_factory() -> Option<IAudioPolicyConfigFactory> {
+    let name = windows::core::HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
+    unsafe { windows::Win32::System::WinRT::RoGetActivationFactory(&name).ok() }
+}
+
+fn full_id(id: &str) -> String {
+    format!(r"\\?\SWD#MMDEVAPI#{id}#{{e6327cad-dcec-4949-ae8a-991e976a79d2}}")
+}
+
+/// Вивід процесу `pid` — у пристрій (повний шлях, як повертає Windows; порожньо — як у системи).
+/// Процеси без звуку Windows відхиляє з E_INVALIDARG.
+fn set_app_device(f: &IAudioPolicyConfigFactory, pid: u32, full: &str) -> windows::core::Result<()> {
+    let h = windows::core::HSTRING::from(full);
+    unsafe {
+        let raw: *mut std::ffi::c_void = std::mem::transmute_copy(&h);
+        for role in [eConsole, eMultimedia] {
+            f.SetPersistedDefaultAudioEndpoint(pid, eRender, role, raw).ok()?;
+        }
+    }
+    Ok(())
+}
+
+/// Куди зараз направлено процес (повний шлях; порожньо — за замовчуванням). None — у процесу немає звуку.
+fn get_app_device(f: &IAudioPolicyConfigFactory, pid: u32) -> Option<String> {
+    unsafe {
+        let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
+        f.GetPersistedDefaultAudioEndpoint(pid, eRender, eMultimedia, &mut out).ok().ok()?;
+        let h: windows::core::HSTRING = std::mem::transmute(out);
+        Some(h.to_string())
+    }
+}
+
+/// Підключені пристрої виводу (без гучності й «що грає» — для фонової перевірки).
+pub fn devices() -> Vec<Device> {
+    let Some(en) = enumerator() else { return vec![] };
+    let mut out = vec![];
+    unsafe {
+        if let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            for i in 0..col.GetCount().unwrap_or(0) {
+                let Ok(d) = col.Item(i) else { continue };
+                if let (Some(id), Some(name)) = (device_id(&d), device_name(&d)) {
+                    out.push(Device { id, name });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Що зараз діє за правилами: (програма, куди грає) — для показу у вкладці «Звук».
+pub static ROUTES: std::sync::Mutex<Vec<(String, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+/// Остання помилка правил (напр. непідтримувана версія Windows).
+pub static ROUTE_ERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Фонова перевірка правил раз на 3 с: підключились навушники — програма грає в них, відключились — туди,
+/// куди грала до цього (як було налаштовано в Windows). Працює й коли вікно хабу сховане.
+pub fn spawn_router() {
+    std::thread::spawn(|| {
+        com();
+        let mut factory: Option<IAudioPolicyConfigFactory> = None;
+        // pid → (що поставив хаб, що було до хабу) — лише процеси, які хаб направив у пристрій
+        let mut applied: std::collections::HashMap<u32, (String, String)> = Default::default();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let rules: Vec<_> = crate::config::get().audio_rules.iter()
+                .filter(|r| r.enabled && !r.app.trim().is_empty() && !r.device.trim().is_empty()).cloned().collect();
+            if rules.is_empty() && applied.is_empty() {
+                ROUTES.lock().unwrap().clear();
+                continue;
+            }
+            if factory.is_none() {
+                factory = policy_factory();
+                if factory.is_none() {
+                    *ROUTE_ERR.lock().unwrap() = Some("Ця версія Windows не дозволяє вибирати пристрій для окремої програми".into());
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    continue;
+                }
+            }
+            let f = factory.as_ref().unwrap();
+            let devs = devices();
+            let procs = crate::shell::processes();
+            // pid → пристрій за правилом (None — пристрій зараз відключений)
+            let mut want: std::collections::HashMap<u32, Option<String>> = Default::default();
+            let mut routes = vec![];
+            for r in &rules {
+                let needle = r.device.to_lowercase();
+                let dev = devs.iter().find(|d| d.name.to_lowercase().contains(&needle));
+                let exe = r.app.trim().to_lowercase();
+                let exe = if exe.ends_with(".exe") { exe } else { format!("{exe}.exe") };
+                for (pid, _) in procs.iter().filter(|(_, n)| *n == exe) {
+                    want.insert(*pid, dev.map(|d| full_id(&d.id)));
+                }
+                routes.push((r.app.clone(), dev.map(|d| d.name.clone())));
+            }
+            let mut err = None;
+            // направлені хабом, але пристрій відключився або правило зняли — повертаємо як було
+            for (pid, (_, orig)) in applied.clone() {
+                if want.get(&pid).is_some_and(|t| t.is_some()) {
+                    continue;
+                }
+                if procs.iter().any(|(p, _)| *p == pid) {
+                    let _ = set_app_device(f, pid, &orig);
+                }
+                applied.remove(&pid);
+            }
+            for (pid, target) in want {
+                let Some(target) = target else { continue };
+                if applied.get(&pid).is_some_and(|(t, _)| *t == target) {
+                    continue;
+                }
+                // у процесу немає звуку (Chrome має багато службових процесів) — пропускаємо
+                let Some(cur) = get_app_device(f, pid) else { continue };
+                let orig = applied.get(&pid).map(|(_, o)| o.clone()).unwrap_or(cur);
+                match set_app_device(f, pid, &target) {
+                    Ok(()) => {
+                        applied.insert(pid, (target, orig));
+                    }
+                    Err(e) if e.code().0 == 0x80070057u32 as i32 => {}
+                    Err(e) => err = Some(format!("Не вдалося перенаправити звук: {}", e.message())),
+                }
+            }
+            *ROUTE_ERR.lock().unwrap() = err;
+            *ROUTES.lock().unwrap() = routes;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    /// Діагностика: куди направлені процеси chrome.exe (нічого не змінює).
+    #[test]
+    #[ignore]
+    fn policy_factory_available() {
+        super::com();
+        let f = super::policy_factory().expect("factory");
+        for (pid, _) in crate::shell::processes().into_iter().filter(|(_, n)| n == "chrome.exe") {
+            if let Some(cur) = super::get_app_device(&f, pid) {
+                println!("chrome {pid}: '{cur}'");
+            }
+        }
+    }
+}

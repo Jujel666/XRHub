@@ -17,6 +17,7 @@ mod gamma;
 mod icon;
 mod llm;
 mod modules;
+mod game;
 mod rctrl;
 mod remote;
 mod settings;
@@ -36,6 +37,8 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, Predefin
 use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const W: f32 = 720.0;
+/// вкладки головного екрана: (значок, назва)
+const TABS: [(&str, &str); 3] = [("⌂", "Головна"), ("♪", "Звук"), ("🎮", "Гра")];
 const H: f32 = 600.0;
 pub const SW: f32 = 860.0;
 pub const SH: f32 = 600.0;
@@ -70,14 +73,21 @@ pub fn game_on() -> bool {
     GAME.load(Ordering::Relaxed)
 }
 
-/// Увімкнути/вимкнути ігровий режим: команди з налаштувань виконуються у фоні.
+/// пояснення до останнього перемикання ігрового режиму (для сповіщення у вікні)
+static GAME_MSG: Mutex<Option<String>> = Mutex::new(None);
+
+/// Увімкнути/вимкнути ігровий режим вручну (вікно, трей, Telegram). Що саме робить — див. game.rs.
 pub fn set_game(on: bool) {
+    set_game_ex(on, false);
+}
+
+/// `auto` — перемкнуло автовизначення гри.
+fn set_game_ex(on: bool, auto: bool) {
+    if on == game_on() {
+        return;
+    }
     GAME.store(on, Ordering::Relaxed);
-    let cfg = config::get();
-    let cmds = if on { cfg.game_on.clone() } else { cfg.game_off.clone() };
-    std::thread::spawn(move || {
-        let _ = sysmon::run_commands(&cmds);
-    });
+    *GAME_MSG.lock().unwrap() = Some(game::set(on, auto));
     GAME_DIRTY.store(true, Ordering::Relaxed);
     wake();
 }
@@ -99,6 +109,7 @@ fn wake() {
 }
 
 static START_CHAT: AtomicBool = AtomicBool::new(false);
+static START_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn set_chat_on_start() {
     START_CHAT.store(true, Ordering::Relaxed);
     wake();
@@ -250,6 +261,8 @@ struct Hub {
     chat: chat::Shared,
     chat_input: String,
     chat_scroll: bool,
+    /// активна вкладка головного екрана
+    tab: usize,
     /// мініатюри картинок з історії буфера
     clip_tex: std::collections::HashMap<u64, egui::TextureHandle>,
     // налаштування
@@ -363,12 +376,14 @@ impl Hub {
     /// Іконка трею й позначка в меню — за поточним станом ігрового режиму.
     fn sync_game(&mut self) {
         let on = game_on();
+        let msg = GAME_MSG.lock().unwrap().take()
+            .unwrap_or_else(|| if on { "Ігровий режим увімкнено".into() } else { "Ігровий режим вимкнено".into() });
         self.menu_game.set_checked(on);
         let n = 32;
         if let Ok(i) = tray_icon::Icon::from_rgba(icon::draw(n, if on { icon::GAME } else { icon::BLUE }), n, n) {
             let _ = self.tray.set_icon(Some(i));
         }
-        self.note(if on { "Ігровий режим увімкнено" } else { "Ігровий режим вимкнено" });
+        self.note(msg);
     }
 
     /// Перереєструвати гарячі клавіші; у разі помилки старі залишаються.
@@ -986,14 +1001,14 @@ impl Hub {
     fn search_bar(&mut self, ui: &mut egui::Ui, hint: &str) -> egui::Response {
         let pal = p();
         ui.horizontal(|ui| {
-            ui.set_min_height(52.0);
-            ui.add_space(18.0);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
+            ui.set_min_height(38.0);
+            ui.add_space(14.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
             magnifier(ui.painter(), rect.center(), pal.text2);
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.add(egui::TextEdit::singleline(&mut self.query)
                 .hint_text(RichText::new(hint).color(pal.text3))
-                .font(FontId::proportional(22.0))
+                .font(FontId::proportional(16.0))
                 .frame(egui::Frame::NONE)
                 .margin(Margin::ZERO)
                 .desired_width(ui.available_width() - 16.0))
@@ -1120,8 +1135,66 @@ impl Hub {
         });
     }
 
-    /// Порожній запит: кільця завантаження, стан сервісів, швидкі дії.
+    /// Порожній запит: вкладки «Головна», «Звук», «Гра».
     fn home(&mut self, ui: &mut egui::Ui) {
+        // Ctrl+Tab / Ctrl+Shift+Tab — наступна / попередня вкладка
+        let n = TABS.len();
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab)) {
+            self.tab = (self.tab + 1) % n;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)) {
+            self.tab = (self.tab + n - 1) % n;
+        }
+        self.tab = self.tab.min(n - 1);
+        self.tab_bar(ui);
+        ui.add_space(10.0);
+        match self.tab {
+            0 => self.tab_main(ui),
+            1 => self.tab_sound(ui),
+            _ => self.tab_game(ui),
+        }
+        if !self.index.lock().unwrap().ready {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Індексую програми…").size(12.0).color(p().text3));
+        }
+    }
+
+    /// Смуга вкладок: значок + назва, активна — з підкресленням кольору акценту.
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let pal = p();
+        let w = ui.available_width();
+        let (bar, _) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::hover());
+        ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, pal.sep));
+        let tw = w / TABS.len() as f32;
+        for (i, (glyph, name)) in TABS.iter().enumerate() {
+            let r = egui::Rect::from_min_size(egui::pos2(bar.left() + tw * i as f32, bar.top()), egui::vec2(tw, bar.height()));
+            let resp = ui.interact(r, ui.make_persistent_id(("hub-tab", i)), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, self.tab == i, *name));
+            let sel = self.tab == i;
+            if resp.hovered() && !sel {
+                ui.painter().rect_filled(r.shrink2(egui::vec2(4.0, 3.0)), CornerRadius::same(7), pal.hover);
+            }
+            let color = if sel { pal.accent } else if resp.hovered() { pal.text } else { pal.text2 };
+            let font = if sel { semibold(13.5) } else { FontId::proportional(13.5) };
+            let g = ui.painter().layout_no_wrap(glyph.to_string(), FontId::proportional(14.0), color);
+            let t = ui.painter().layout_no_wrap(name.to_string(), font, color);
+            let total = g.size().x + 6.0 + t.size().x;
+            let x0 = r.center().x - total / 2.0;
+            let cy = r.center().y - 2.0;
+            ui.painter().galley(egui::pos2(x0, cy - g.size().y / 2.0), g.clone(), color);
+            ui.painter().galley(egui::pos2(x0 + g.size().x + 6.0, cy - t.size().y / 2.0), t, color);
+            if sel {
+                let u = egui::Rect::from_center_size(egui::pos2(r.center().x, bar.bottom() - 1.5), egui::vec2(total + 12.0, 3.0));
+                ui.painter().rect_filled(u, CornerRadius::same(2), pal.accent);
+            }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.tab = i;
+            }
+        }
+    }
+
+    /// «Головна»: як раніше, але звук — на окремій вкладці.
+    fn tab_main(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let pal = p();
         let cfg = config::get();
@@ -1162,14 +1235,10 @@ impl Hub {
                     chip(ui, if v { pal.green } else { pal.text3 }, if v { "Голосовий ввід працює" } else { "Голосовий ввід вимкнено" });
                 }
             });
-            ui.add_space(12.0);
+            ui.add_space(10.0);
         }
         self.display_row(ui);
         ui.add_space(12.0);
-        if cfg.quick_audio {
-            self.sound_row(ui);
-            ui.add_space(12.0);
-        }
         self.modules_row(ui);
         ui.add_space(12.0);
         if cfg.tray_style == "row" {
@@ -1224,8 +1293,169 @@ impl Hub {
             }
             ui.label(RichText::new("— дії з виділеним текстом у будь-якій програмі").size(12.0).color(pal.text2));
         });
-        if !self.index.lock().unwrap().ready {
-            ui.label(RichText::new("Індексую програми…").size(12.0).color(pal.text3));
+    }
+
+    /// «Звук»: гучність, пристрій, медіа і правила для окремих програм.
+    fn tab_sound(&mut self, ui: &mut egui::Ui) {
+        let pal = p();
+        let mut cfg = (*config::get()).clone();
+        self.sound_row(ui);
+        if self.status.lock().unwrap().audio.is_none() {
+            ui.label(RichText::new("Пристроїв виводу звуку не знайдено").size(12.5).color(pal.text3));
+        }
+        ui.add_space(14.0);
+        ui.label(RichText::new("Звук програм").font(semibold(13.5)));
+        ui.label(RichText::new("Програма грає в пристрій, коли він підключений; коли відключений — туди, куди грала раніше (як налаштовано у Windows).")
+            .size(12.0).color(pal.text2));
+        ui.add_space(6.0);
+        let devices: Vec<String> = self.status.lock().unwrap().audio.as_ref()
+            .map(|a| a.devices.iter().map(|d| d.name.clone()).collect()).unwrap_or_default();
+        let routes = audio::ROUTES.lock().unwrap().clone();
+        let mut del = None;
+        let mut changed = false;
+        for (i, r) in cfg.audio_rules.iter_mut().enumerate() {
+            egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    changed |= widgets::toggle(ui, &mut r.enabled).changed();
+                    ui.add_space(4.0);
+                    changed |= ui.add(egui::TextEdit::singleline(&mut r.app).desired_width(110.0).hint_text("chrome.exe")).changed();
+                    ui.label(RichText::new("→").color(pal.text2));
+                    changed |= ui.add(egui::TextEdit::singleline(&mut r.device).desired_width(140.0).hint_text("назва пристрою")).changed();
+                    egui::ComboBox::from_id_salt(("rule_dev", i)).width(24.0).selected_text("").show_ui(ui, |ui| {
+                        for d in &devices {
+                            if ui.selectable_label(false, d).clicked() {
+                                r.device = d.clone();
+                                changed = true;
+                            }
+                        }
+                    }).response.on_hover_text("Вибрати з підключених");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let x = ui.add(egui::Button::new(RichText::new("✕").color(pal.text2)).frame(false)).on_hover_text("Прибрати правило");
+                        if x.clicked() {
+                            del = Some(i);
+                        }
+                        let live = routes.iter().find(|(a, _)| a == &r.app).and_then(|(_, d)| d.clone());
+                        let (t, c) = match (r.enabled, live) {
+                            (false, _) => ("вимкнено".to_string(), pal.text3),
+                            (true, Some(_)) => ("грає в пристрій".to_string(), pal.green),
+                            (true, None) => ("пристрій відключено — грає як налаштовано у Windows".to_string(), pal.text3),
+                        };
+                        ui.label(RichText::new(t).size(12.0).color(c));
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(i) = del {
+            cfg.audio_rules.remove(i);
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("+ Правило").clicked() {
+                cfg.audio_rules.push(config::AudioRule { enabled: true, ..Default::default() });
+                changed = true;
+            }
+            if !cfg.audio_rules.iter().any(|r| r.app.to_lowercase().starts_with("chrome")) && ui.button("+ Chrome → AirPods").clicked() {
+                cfg.audio_rules.push(config::AudioRule { enabled: true, app: "chrome.exe".into(), device: "AirPods".into() });
+                changed = true;
+            }
+        });
+        if let Some(e) = audio::ROUTE_ERR.lock().unwrap().clone() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(e).size(12.0).color(pal.red));
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Достатньо частини назви (напр. «AirPods»). Якщо звук не перейшов одразу — постав відтворення на паузу й продовж.")
+            .size(11.5).color(pal.text3));
+        if changed {
+            let _ = config::set(cfg);
+        }
+    }
+
+    /// «Гра»: ігровий режим і що він робить.
+    fn tab_game(&mut self, ui: &mut egui::Ui) {
+        let pal = p();
+        let mut cfg = (*config::get()).clone();
+        let mut changed = false;
+        egui::Frame::new().fill(if game_on() { pal.accent } else { pal.group }).corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let tc = if game_on() { Color32::WHITE } else { pal.text };
+                ui.label(RichText::new("🎮").size(26.0).color(tc));
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(if game_on() { "Ігровий режим увімкнено" } else { "Ігровий режим вимкнено" })
+                        .font(semibold(16.0)).color(tc));
+                    let sub = match (game_on(), game::is_auto(), game::CURRENT.lock().unwrap().clone()) {
+                        (true, true, g) => format!("Увімкнувся сам{} — вимкнеться після закриття гри", g.map(|g| format!(": {g}")).unwrap_or_default()),
+                        (true, false, Some(g)) => format!("Гра: {g} — пріоритет «Високий»"),
+                        (true, false, None) => "Відкрий гру — хаб підніме їй пріоритет".into(),
+                        (false, _, _) => "Звільняє ресурси й віддає їх грі. Вимкнення повертає все як було.".into(),
+                    };
+                    ui.label(RichText::new(sub).size(12.5).color(if game_on() { Color32::from_white_alpha(220) } else { pal.text2 }));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut on = game_on();
+                    if widgets::toggle(ui, &mut on).changed() {
+                        self.toggle_game();
+                    }
+                });
+            });
+        });
+        ui.add_space(12.0);
+        ui.label(RichText::new("Що робить").font(semibold(13.5)));
+        ui.add_space(4.0);
+        let mut opt = |ui: &mut egui::Ui, v: &mut bool, title: &str, sub: &str| {
+            ui.horizontal(|ui| {
+                changed |= widgets::toggle(ui, v).changed();
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(RichText::new(title).size(13.5));
+                    ui.label(RichText::new(sub).size(11.5).color(pal.text2));
+                });
+            });
+            ui.add_space(4.0);
+        };
+        egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            opt(ui, &mut cfg.game_auto, "Вмикати автоматично",
+                "Коли запущено гру на весь екран (не браузер і не відео); вимикається, коли гру закрито");
+            opt(ui, &mut cfg.game_boost, "Пріоритет гри «Високий»",
+                "Процесор віддає грі перевагу над фоновими програмами");
+            opt(ui, &mut cfg.game_win_mode, "Ігровий режим Windows, без фонового запису",
+                "Вмикає Game Mode і вимикає Game DVR (запис останніх хвилин гри)");
+            opt(ui, &mut cfg.game_quiet_hub, "Хаб — найнижчий пріоритет",
+                "Хаб не забирає ресурси, поки ти граєш");
+        });
+        ui.add_space(10.0);
+        ui.label(RichText::new("Звільнити відеопам'ять і закрити програми").font(semibold(13.5)));
+        ui.add_space(4.0);
+        egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let cmds = if cfg.game_on.is_empty() { "немає".to_string() } else { cfg.game_on.join("; ") };
+            ui.label(RichText::new(format!("Команди при ввімкненні: {cmds}")).size(12.5).color(pal.text2));
+            if !cfg.game_off.is_empty() {
+                ui.label(RichText::new(format!("При вимкненні: {}", cfg.game_off.join("; "))).size(12.5).color(pal.text2));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Закрити програми:").size(12.5));
+                let mut list = cfg.game_close.join(", ");
+                if ui.add(egui::TextEdit::singleline(&mut list).desired_width(ui.available_width())
+                    .hint_text("напр. steamwebhelper.exe, onedrive.exe")).changed() {
+                    cfg.game_close = list.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+                    changed = true;
+                }
+            });
+            ui.label(RichText::new("Закриваються м'яко, як кнопкою «Закрити». Команди змінюються в Налаштуваннях → Стан ПК.")
+                .size(11.5).color(pal.text3));
+        });
+        if changed {
+            let _ = config::set(cfg);
         }
     }
 
@@ -1533,7 +1763,8 @@ impl Hub {
         let st = self.status.lock().unwrap().station.clone();
         let dur = |s: u64| if s >= 3600 { format!("{} год {:02} хв", s / 3600, s % 3600 / 60) } else { format!("{} хв", s / 60) };
         let (text, color, level, tip) = match &st {
-            None => ("—".to_string(), pal.text3, None, "Шлюз станції не відповідає".to_string()),
+            None => ("—".to_string(), pal.text3, None,
+                     format!("Шлюз станції ({}) не відповідає — мабуть, не запущений", config::get().station_url)),
             Some(s) if !s.online => ("—".to_string(), pal.text3, s.pct, "Станція не на зв'язку зі шлюзом".to_string()),
             Some(s) => {
                 let pct = s.pct.unwrap_or(0.0);
@@ -1584,7 +1815,11 @@ impl Hub {
     /// Заряд мишки з програми AJ159 — те саме значення, що в її треї. Клік відкриває програму.
     fn mouse_chip(&self, ui: &mut egui::Ui) {
         let pal = p();
-        let m = self.status.lock().unwrap().mouse.clone();
+        let (m, old_app) = {
+            let s = self.status.lock().unwrap();
+            // стара .NET-версія AJ159Control заряд хабу не передає
+            (s.mouse.clone(), s.running.contains("aj159control.exe") && !s.running.contains("aj159-control.exe"))
+        };
         let (text, color, tip) = match &m {
             Some(m) if m.online => {
                 let b = m.battery.unwrap_or(0);
@@ -1594,7 +1829,9 @@ impl Hub {
             }
             Some(m) if m.connected => ("спить".into(), pal.text3, "Мишка спить — поворушіть нею".into()),
             Some(_) => ("—".into(), pal.text3, "Мишка не підключена".into()),
-            None => ("—".into(), pal.text3, "Програма AJ159 не запущена".into()),
+            None if old_app => ("—".into(), pal.text3,
+                "Запущена стара версія AJ159Control — вона не передає заряд хабу.\nЗакрий її й запусти aj159-control.exe".into()),
+            None => ("—".into(), pal.text3, "Програма мишки (aj159-control) не запущена або давно не оновлювала заряд".into()),
         };
         ui.add_space(6.0);
         let resp = ui.horizontal(|ui| {
@@ -1849,16 +2086,19 @@ fn ring(painter: &egui::Painter, c: egui::Pos2, r: f32, frac: f32, color: Color3
 fn ring_tile(ui: &mut egui::Ui, w: f32, title: &str, frac: f32, value: String, sub: String, color: Color32) {
     let pal = p();
     let color = if frac > 0.9 { pal.red } else { color };
-    egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(8, 12)).show(ui, |ui| {
+    egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(8, 7)).show(ui, |ui| {
         ui.set_width(w - 16.0);
-        ui.vertical_centered(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), Sense::hover());
-            ring(ui.painter(), rect.center(), 27.0, frac, color, 7.0);
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, value, semibold(15.0), pal.text);
-            ui.add_space(4.0);
-            ui.label(RichText::new(title).font(semibold(13.0)));
-            ui.add(egui::Label::new(RichText::new(if sub.is_empty() { " ".into() } else { sub }).size(11.5).color(pal.text2)).truncate());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), Sense::hover());
+            ring(ui.painter(), rect.center(), 16.5, frac, color, 4.5);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, value, semibold(11.5), pal.text);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(title).font(semibold(12.5))).truncate());
+                ui.add(egui::Label::new(RichText::new(if sub.is_empty() { " ".into() } else { sub }).size(11.0).color(pal.text2)).truncate());
+            });
         });
     });
 }
@@ -1949,6 +2189,7 @@ fn paint_mouse(p: &egui::Painter, c: egui::Pos2, col: Color32, level: Option<u8>
     p.line_segment([egui::pos2(c.x, body.top() + 2.5), egui::pos2(c.x, body.top() + 6.0)], Stroke::new(1.3, col));
 }
 
+/// Картка інструмента: значок, назва, опис, гаряча клавіша.
 fn action_tile(ui: &mut egui::Ui, glyph: &str, label: &str, active: bool) -> egui::Response {
     let pal = p();
     let fill = if active { pal.accent } else { pal.group };
@@ -2069,7 +2310,15 @@ impl eframe::App for Hub {
 fn single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\Hub-rs\0".encode_utf16().collect();
+    // портативна копія (hub.json поруч з exe) — окремий екземпляр, щоб не заважати встановленому хабу
+    let dir = config::data_dir().to_string_lossy().to_lowercase();
+    let portable = std::env::var_os("APPDATA").is_none_or(|a| !dir.starts_with(&a.to_string_lossy().to_lowercase()));
+    let id = if portable {
+        format!("Local\\Hub-rs-{:x}\0", dir.bytes().fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64)))
+    } else {
+        "Local\\Hub-rs\0".to_string()
+    };
+    let name: Vec<u16> = id.encode_utf16().collect();
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         !h.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
@@ -2202,6 +2451,8 @@ fn main() -> eframe::Result {
         let monitor_on = Arc::new(AtomicBool::new(false));
         sysmon::spawn(status.clone(), monitor_on.clone(), wake);
         remote::spawn();
+        audio::spawn_router();
+        game::spawn_watcher(|on| set_game_ex(on, true));
 
         // для перевірки без гарячих клавіш: hub.exe --show [запит] | --text "текст" | --settings [сторінка]
         let args: Vec<String> = std::env::args().collect();
@@ -2209,6 +2460,10 @@ fn main() -> eframe::Result {
         let mut set = settings::State::new(hk_error);
         match args.get(1).map(String::as_str) {
             Some("--clip") => post(Request::Clip),
+            Some("--tab") => {
+                START_TAB.store(args.get(2).and_then(|t| t.parse().ok()).unwrap_or(0), Ordering::Relaxed);
+                post(Request::Launcher);
+            }
             Some("--chat") => {
                 set_chat_on_start();
             }
@@ -2257,6 +2512,7 @@ fn main() -> eframe::Result {
             chat: Default::default(),
             chat_input: String::new(),
             chat_scroll: false,
+            tab: START_TAB.load(Ordering::Relaxed),
             clip_tex: Default::default(),
             dragged_to: None,
             dragging: false,
