@@ -203,7 +203,21 @@ pub fn view(hub: &mut Hub, ui: &mut Ui) {
         if w::traffic_lights(ui).is_some() {
             hub.hide(&ctx);
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let back = ui.add(egui::Button::new(RichText::new("‹  Назад").size(13.0).color(pal.accent)).frame(false))
+                .on_hover_text("Повернутися до хабу (Esc)")
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if back.clicked() {
+                hub.set.flush();
+                hub.show(&ctx, crate::Mode::Launcher);
+            }
+        });
     });
+    // Esc — назад до хабу (а не закрити, щоб не губити місце)
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.memory(|m| m.focused().is_none()) {
+        hub.set.flush();
+        hub.show(&ctx, crate::Mode::Launcher);
+    }
     sb.add_space(22.0);
     sb.spacing_mut().item_spacing.y = 2.0;
     for (pg, _, glyph, color, label) in PAGES {
