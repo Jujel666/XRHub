@@ -24,6 +24,8 @@ pub struct Module {
     /// ім'я процесу для стану й закриття (напр. app.exe); порожньо — стан невідомий
     pub process: String,
     pub actions: Vec<ModAction>,
+    /// лівий клік по плитці на головній вмикає/вимикає програму (меню — правим кліком)
+    pub click_toggle: bool,
 }
 
 impl Module {

@@ -619,6 +619,7 @@ impl Hub {
             for (i, m) in cfg.modules.iter().enumerate() {
                 let known = !m.process.is_empty();
                 let on = known && running.contains(&m.process.to_lowercase());
+                let quick = known && m.click_toggle;
                 let resp = egui::Frame::new().fill(pal.group).corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin { left: 8, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -631,14 +632,26 @@ impl Hub {
                             ui.painter().circle_filled(c, 3.5, if on { pal.green } else { pal.text3 });
                         }
                         ui.label(RichText::new(&m.name).size(13.5));
-                        ui.label(RichText::new("⌄").size(12.0).color(pal.text3));
+                        if !quick {
+                            ui.label(RichText::new("⌄").size(12.0).color(pal.text3));
+                        }
                     });
                 }).response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &m.name));
+                let resp = if quick {
+                    if resp.clicked() {
+                        op = Some((i, if on { ModOp::Close } else { ModOp::Launch }));
+                    }
+                    resp.on_hover_text(format!("{} — клік: {}; правий клік — меню",
+                                               if on { "запущено" } else { "не запущено" }, if on { "закрити" } else { "запустити" }))
+                } else {
+                    resp
+                };
                 if resp.hovered() {
                     ui.painter().rect_filled(resp.rect, CornerRadius::same(12), pal.hover);
                 }
-                egui::Popup::menu(&resp).show(|ui| {
+                let popup = if quick { egui::Popup::context_menu(&resp) } else { egui::Popup::menu(&resp) };
+                popup.show(|ui| {
                     ui.set_min_width(200.0);
                     ui.label(RichText::new(&m.name).font(semibold(13.0)));
                     if known {

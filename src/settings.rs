@@ -901,6 +901,10 @@ fn modules_page(hub: &mut Hub, ui: &mut Ui) {
                 text_field(ui, &mut m.process, 200.0, "program.exe");
             });
             divider(ui);
+            row(ui, "Лівий клік — увімкнути/вимкнути", "На головній: клік запускає або закриває програму, меню — правим кліком. Потрібен процес", |ui| {
+                w::toggle(ui, &mut m.click_toggle);
+            });
+            divider(ui);
             ui.add_space(8.0);
             ui.label(RichText::new("Власні дії в меню (команди cmd)").size(12.5).color(pal.text2));
             ui.add_space(4.0);
