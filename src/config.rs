@@ -193,10 +193,32 @@ pub fn data_dir() -> PathBuf {
         if exe.join("hub.json").exists() {
             return exe;
         }
-        let d = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(exe).join("Hub");
+        // папку беремо в системи, а не зі змінної APPDATA: процес, запущений без неї (напр. з пошуку Windows),
+        // інакше шукав би дані в «папка_exe\Hub», а це на Windows той самий hub.exe — і стартував із налаштуваннями за замовчуванням
+        let d = roaming_appdata().join("Hub");
         let _ = std::fs::create_dir_all(&d);
         d
     }).clone()
+}
+
+fn roaming_appdata() -> PathBuf {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_RoamingAppData, SHGetKnownFolderPath};
+    unsafe {
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        let ok = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, std::ptr::null_mut(), &mut p) == 0 && !p.is_null();
+        let r = ok.then(|| {
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
+        });
+        CoTaskMemFree(p as _);
+        if let Some(r) = r {
+            return r;
+        }
+    }
+    std::env::var_os("APPDATA").map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("AppData").join("Roaming")))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn path() -> PathBuf {
@@ -234,7 +256,15 @@ pub fn reload() {
 
 impl Config {
     pub fn load() -> Self {
-        let text = std::fs::read_to_string(path()).ok();
+        let read = std::fs::read_to_string(path());
+        // файл є, але прочитати не вдалося (зайнятий тощо) — НЕ перезаписуємо його значеннями за замовчуванням
+        let unreadable = matches!(&read, Err(e) if e.kind() != std::io::ErrorKind::NotFound);
+        if let Err(e) = &read {
+            if unreadable {
+                log_err(&format!("не вдалося прочитати {}: {e}", path().display()));
+            }
+        }
+        let text = read.ok();
         let value: Option<serde_json::Value> = text.as_deref()
             .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok());
         let mut cfg: Config = value.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
@@ -248,8 +278,15 @@ impl Config {
         let missing = match &value {
             Some(serde_json::Value::Object(u)) => defaults.as_object().unwrap().keys().any(|k| !u.contains_key(k)),
             Some(_) => false, // зламаний файл не перезаписуємо — людина побачить помилку в редакторі
-            None => text.is_none(),
+            None => text.is_none() && !unreadable,
         };
+        if text.is_some() && value.is_none() {
+            log_err("hub.json — некоректний JSON, використано типові налаштування");
+        } else if let Some(v) = &value {
+            if let Err(e) = serde_json::from_value::<Config>(v.clone()) {
+                log_err(&format!("hub.json — помилка в значеннях ({e}), використано типові налаштування"));
+            }
+        }
         if missing {
             let _ = cfg.save();
         }
@@ -338,5 +375,13 @@ mod tests {
         assert!(c.hide_on_blur && c.calculator);
         assert_eq!(c.hotkey_text, "Ctrl+E");
         assert!(c.right_ctrl);
+    }
+}
+
+
+fn log_err(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("hub.log")) {
+        let _ = writeln!(f, "config: {msg}");
     }
 }
