@@ -25,3 +25,15 @@ Rules:
 - Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
 - After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
 - A committed graphify-out/graph.json is rewritten whole on every build, so a large diff to it in a pull request is expected. Do not flag it as churn or suggest skipping the graph rebuild or its hooks.
+
+## Спільні домовленості (_coord, 2026-12-11)
+
+Однакові для всіх проєктів власника; взято з `montage-ai` і `hub`.
+
+- Координація. Перед роботою прочитай `D:\AI_Projects\_coord\board.md` (хто що тримає) і `D:\AI_Projects\_coord\projects.md` (реєстр). Захоплення записуй через `D:\AI_Projects\_coord\claim.ps1`; після роботи знімай. Чуже захоплення не чіпай: чекай або обходь і пиши в журнал.
+- Одна сесія на проєкт. Проєкт веде окрема сесія, яка працює лише у своїй папці. Робота, що зачіпає кілька проєктів, іде через дошку.
+- Журнал проєкту: `D:\AI_Projects\_coord\journal\XRHub.md`; прочитай його на старті разом із `board.md` і `projects.md`. Після кожного блоку роботи (коміт, мерж, тест, рішення власника) допиши зверху запис за шаблоном `D:\AI_Projects\_coord\journal\README.md`. Коли сесія важка, не тягни далі: запиши передачу в журнал, зніми свої claim і попроси відкрити нову сесію.
+- Тема Пультика для всіх проєктів. Інтерфейси переводимо на візуальну тему Pultik Design System (токени, CSS і crate `pultik-ui` у `D:\AI_Projects\pultik-design`, гілка `claude/design-system`). Мову проєкту й стек зберігаємо: беремо лише токени й стилі.
+- Цей репозиторій (XRHub) заморожено: нових функцій не робимо. Основний застосунок тепер Пультик.
+- Безпека на ПК власника: не чіпати `powercfg`; у реєстр писати лише в `HKCU`; мережа лише `127.0.0.1`.
+- Демо й тести запускай з окремою папкою налаштувань, а не з реальними налаштуваннями користувача (`%APPDATA%\...`, `D:\Progs\...`).
